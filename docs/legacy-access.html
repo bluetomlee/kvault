@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kvault 接入老系统：谁还能读到明文</title>
+<meta name="description" content="说明把老系统里存在表和配置中的密钥接入 kvault 之后，普通工程师、管理员和 kvault 主机三种被攻破的情况下攻击者各拿到什么，以及为了让管理员中毒也拿不到明文需要做的五件事和仍然守不住的地方。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* 布局：单栏文档，图在前、表在后；等宽字只用于编号、令牌和代码 */
+:root {
+  --bg: #f3f5f7;
+  --surface: #ffffff;
+  --ink: #14202b;
+  --muted: #5a6875;
+  --line: #cdd5dc;
+  --accent: #0b6e63;
+  --danger: #b3261e;
+  --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f161c;
+    --surface: #172129;
+    --ink: #e4eaef;
+    --muted: #93a1ad;
+    --line: #2f3d48;
+    --accent: #45c9b8;
+    --danger: #ff8f84;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f161c;
+  --surface: #172129;
+  --ink: #e4eaef;
+  --muted: #93a1ad;
+  --line: #2f3d48;
+  --accent: #45c9b8;
+  --danger: #ff8f84;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.75;
+}
+main {
+  max-width: 940px;
+  margin: 0 auto;
+  padding: 48px 20px 80px;
+  display: flex;
+  flex-direction: column;
+  gap: 44px;
+}
+header { display: flex; flex-direction: column; gap: 12px; }
+.kicker {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--accent);
+  letter-spacing: 0.04em;
+}
+h1 { font-size: 32px; line-height: 1.25; margin: 0; text-wrap: balance; }
+h2 { font-size: 20px; line-height: 1.35; margin: 0 0 12px; text-wrap: balance; }
+p { margin: 0; max-width: 40em; }
+.lede { color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 14px; }
+section > h2 { margin-bottom: 0; }
+code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+figure {
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 20px 16px 16px;
+}
+.scroll { overflow-x: auto; }
+figure svg { display: block; width: 100%; min-width: 720px; height: auto; color: var(--ink); }
+figcaption { margin-top: 14px; font-size: 14px; color: var(--muted); max-width: 46em; }
+/* SVG 元素样式 */
+svg text { font-family: var(--font-body); font-size: 12.5px; fill: currentColor; }
+svg .t-title { font-size: 14px; font-weight: 600; }
+svg .t-sub { font-size: 11.5px; fill: var(--muted); }
+svg .t-mono { font-family: var(--font-mono); }
+svg .t-acc { fill: var(--accent); }
+svg .t-bad { fill: var(--danger); }
+svg .bx { fill: var(--bg); stroke: currentColor; stroke-width: 1.2; }
+svg .bx-acc { fill: var(--bg); stroke: var(--accent); stroke-width: 2; }
+svg .zone { fill: none; stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 6 5; }
+svg .ln { fill: none; stroke: currentColor; stroke-width: 1.3; }
+svg .ln-acc { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+svg .ln-bad { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+svg .dash { stroke-dasharray: 5 4; }
+svg .mk { fill: currentColor; }
+svg .mk-acc { fill: var(--accent); }
+svg .mk-bad { fill: var(--danger); }
+table { width: 100%; border-collapse: collapse; font-size: 14.5px; line-height: 1.6; min-width: 640px; }
+th, td { text-align: left; vertical-align: top; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 13px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+td:first-child { font-weight: 600; width: 28%; }
+td:nth-child(2) { color: var(--muted); width: 30%; }
+tr:last-child td { border-bottom: 0; }
+.tablewrap { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
+.phases { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+.phase { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+.phase.now { border-color: var(--accent); border-width: 2px; }
+.phase h3 { margin: 0 0 2px; font-size: 16px; }
+.phase .when { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.phase.now .when { color: var(--accent); }
+.phase ul { margin: 10px 0 0; padding-left: 18px; font-size: 14.5px; line-height: 1.65; }
+.limits { margin: 0; padding-left: 20px; max-width: 42em; }
+.limits li + li { margin-top: 6px; }
+@media (max-width: 720px) {
+  h1 { font-size: 26px; }
+  .phases { grid-template-columns: 1fr; }
+  main { padding-top: 32px; gap: 36px; }
+}
+
+/* 本页：矩阵和路径图用网格和弹性布局画，窄屏时横向滚动 */
+.matrix { display: grid; grid-template-columns: 170px repeat(3, minmax(170px, 1fr)); min-width: 720px; }
+.matrix > div { padding: 12px 14px; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); font-size: 14.5px; line-height: 1.55; }
+.matrix > div:nth-child(4n) { border-right: 0; }
+.matrix > div:nth-last-child(-n+4) { border-bottom: 0; }
+.matrix .hd { font-size: 13px; color: var(--muted); font-weight: 600; }
+.matrix .hd b { display: block; color: var(--ink); font-size: 14.5px; }
+.matrix .who { font-weight: 600; }
+.tag { display: inline-block; font-family: var(--font-mono); font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 4px; border: 1px solid currentColor; margin-bottom: 4px; }
+.bad { color: var(--danger); }
+.ok { color: var(--accent); }
+.cell-note { display: block; color: var(--muted); font-size: 13.5px; }
+.paths { display: flex; flex-direction: column; gap: 12px; min-width: 720px; }
+.path { display: flex; align-items: stretch; gap: 8px; }
+.node { flex: 1 1 0; background: var(--bg); border: 1.2px solid var(--ink); border-radius: 6px; padding: 9px 11px; font-size: 13.5px; line-height: 1.45; }
+.node b { display: block; font-size: 14px; }
+.node span { color: var(--muted); }
+.node.gate { border: 2px solid var(--accent); }
+.node.gone { border-style: dashed; border-color: var(--muted); color: var(--muted); }
+.node.end { flex: 0 0 170px; border: 0; background: none; padding-left: 4px; }
+.arrow { flex: 0 0 auto; align-self: center; font-family: var(--font-mono); color: var(--muted); }
+.path-label { font-family: var(--font-mono); font-size: 12px; color: var(--muted); margin: 6px 0 -4px; }
+.steps { margin: 0; padding-left: 22px; max-width: 42em; }
+.steps li + li { margin-top: 8px; }
+
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <div class="kicker">kvault / 接入老系统 · 谁还能读到明文</div>
+  <h1>收回读权限只挡得住没权限的人，管理员这条路要单独收紧</h1>
+  <p class="lede">老系统把密钥放在表里或配置系统里。接入 kvault 之后，应用的配置换成占位符，明文的读权限收回。这一步有用，但它解决的是「普通工程师中毒」，解决不了「管理员中毒」。下面分三步看每种情况下攻击者拿到什么。</p>
+</header>
+
+<section>
+  <h2>同一次中毒，在三个阶段分别拿到什么</h2>
+  <figure>
+    <div class="scroll">
+      <div class="matrix">
+        <div class="hd">谁的电脑中毒</div>
+        <div class="hd"><b>改之前</b>明文在表里，很多人能读</div>
+        <div class="hd"><b>只收回读权限</b>应用用占位符，表只留给 kvault 和管理员</div>
+        <div class="hd"><b>再收紧管理员通道</b>明文移进 kvault，表里那行删掉</div>
+
+        <div class="who">普通工程师</div>
+        <div><span class="tag bad">拿到明文</span><span class="cell-note">读表或读配置文件就有</span></div>
+        <div><span class="tag ok">只有占位符</span><span class="cell-note">能通过 kvault 使用没设档位的密钥，带档位的要摸 YubiKey</span></div>
+        <div><span class="tag ok">只有占位符</span><span class="cell-note">同左</span></div>
+
+        <div class="who">运维或库管理员</div>
+        <div><span class="tag bad">拿到明文</span><span class="cell-note">管理员中毒就是这一格</span></div>
+        <div><span class="tag bad">仍然拿到明文</span><span class="cell-note">他本来就能登上去读表，带毒工具以他的身份照样能读</span></div>
+        <div><span class="tag ok">读表读不到</span><span class="cell-note">表里没有了。kvault 的存储是密文，解密权限不在他的账号上</span></div>
+
+        <div class="who">kvault 主机被攻破</div>
+        <div><span class="cell-note">还没有这台机器</span></div>
+        <div><span class="tag bad">拿到明文</span><span class="cell-note">能读进程内存的人拿得到</span></div>
+        <div><span class="tag bad">拿到明文</span><span class="cell-note">这一格任何设计都消不掉，只能让能登上去的人尽量少</span></div>
+      </div>
+    </div>
+    <figcaption>中间一列是只做「换占位符、收回读权限」的结果：第二行没有变化。要让第二行变绿，明文得离开管理员够得着的地方。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>收紧之后，每条路通向哪里</h2>
+  <figure>
+    <div class="scroll">
+      <div class="paths">
+        <div class="path-label">日常使用：工程师和应用</div>
+        <div class="path">
+          <div class="node"><b>工程师的笔记本</b><span>可能装了带毒的 AI 工具</span></div>
+          <div class="arrow">→</div>
+          <div class="node gate"><b>登录 + 摸 YubiKey</b><span>带档位的密钥每个会话摸一次</span></div>
+          <div class="arrow">→</div>
+          <div class="node"><b>kvault</b><span>替他把密钥填进请求</span></div>
+          <div class="arrow">→</div>
+          <div class="node"><b>外部 API</b><span>只发往绑定的域名</span></div>
+          <div class="node end"><span class="tag ok">能用，读不到</span></div>
+        </div>
+
+        <div class="path-label">管理 kvault 主机：极少数人</div>
+        <div class="path">
+          <div class="node"><b>管理员的笔记本</b><span>同样可能中毒</span></div>
+          <div class="arrow">→</div>
+          <div class="node gate"><b>堡垒机</b><span>每次登录摸一次 YubiKey，不复用缓存，这条路上不装 AI 工具</span></div>
+          <div class="arrow">→</div>
+          <div class="node"><b>kvault 主机</b><span>平时靠发布流程部署，不靠人登录</span></div>
+          <div class="node end"><span class="tag bad">登上去就能拿到</span><span class="cell-note">所以这道门要最严</span></div>
+        </div>
+
+        <div class="path-label">解密：只有机器能做</div>
+        <div class="path">
+          <div class="node"><b>kvault 主机</b><span>存储文件是密文</span></div>
+          <div class="arrow">→</div>
+          <div class="node gate"><b>KMS</b><span>解密权限绑定这台机器的角色，不给任何人的账号</span></div>
+          <div class="node end"><span class="tag ok">拿走文件解不开</span></div>
+        </div>
+
+        <div class="path-label">老的表和配置系统</div>
+        <div class="path">
+          <div class="node"><b>管理员或任何人</b><span>读原来那张表</span></div>
+          <div class="arrow">→</div>
+          <div class="node gone"><b>那一行已经删掉</b><span>重要的密钥直接存进 kvault，不再留在表里</span></div>
+          <div class="node end"><span class="tag ok">读不到</span></div>
+        </div>
+      </div>
+    </div>
+    <figcaption>绿框是需要人或机器身份才能过的门。攻击者要拿到明文，只剩第二条路：攻破管理员的专用通道并登上 kvault 主机。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>要做的五件事</h2>
+  <ol class="steps">
+    <li><strong>重要的密钥存进 kvault，把表里那一行删掉。</strong>从表里按需取值的方式（<code>--from-command</code>）只用于过渡期，或者数据源本身已经管得很严的情况。</li>
+    <li><strong>KMS 的解密权限绑定到 kvault 主机的角色。</strong>不给任何人的账号，这样拿到存储文件也解不开。</li>
+    <li><strong>登录 kvault 主机走单独的通道。</strong>堡垒机，每次登录摸一次 YubiKey，不装 AI 工具。日常部署走发布流程。</li>
+    <li><strong>运维日常不读明文。</strong>部署和调接口都通过 kvault 使用密钥。需要明文的只有录入和轮换，次数很少，可以单独审批。</li>
+    <li><strong>迁移完把旧值全部轮换一遍。</strong>它们在表里放了那么久，应当视为已经泄露。</li>
+  </ol>
+</section>
+
+<section>
+  <h2>做完之后仍然守不住的</h2>
+  <ul class="limits">
+    <li><strong>能以 root 登上 kvault 主机的人。</strong>可以从进程内存里读到明文。只能靠把这类人压到最少、登录留痕来控制。</li>
+    <li><strong>录入密钥的人。</strong>录入那一刻他知道明文。办法是录入后立刻让上游轮换一次，这个自动轮换功能 kvault 还没有做。</li>
+    <li><strong>不走 HTTP 的密钥。</strong>数据库密码、SSH 密钥、本地加解密用的密钥，应用必须拿到明文，kvault 管不了，仍然要靠现有的 KMS 或密钥管理系统。</li>
+    <li><strong>在授权范围内滥用。</strong>中毒的笔记本拿不走密钥，但可以通过 kvault 使用它有权使用的那些。靠档位、规则和审批收紧。</li>
+  </ul>
+  <p>结果是把「一个工程师中毒就全丢」变成「要攻破极少数管理员的专用通道才能拿到」。范围缩小了很多，没有缩到零。</p>
+</section>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# Binaries and build output
+/kvault
+/kvault.exe
+/bin/
+/dist/
+*.test
+
+# Test, coverage and profiling output
+*.out
+*.prof
+coverage.*
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# kvault data directories and their contents: never commit these
+.kvault/
+/data/
+store.json
+store.json.lock
+store-*.tmp
+serve.lock
+master.key
+ca.key
+ca.crt
+ca-bundle.pem
+server-ca.pem
+server-ca-bundle.pem
+client.json
+/config.json
+audit.log*
+*.sock
+*.db
+*.log
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp

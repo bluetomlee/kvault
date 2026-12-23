@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>给主密钥加指纹锁</title>
+<meta name="description" content="用大白话和一张示意图解释怎样用 Mac 的安全芯片和指纹保护 kvault 的主密钥。对比现在谁都能读走主密钥的情况和加锁之后必须按指纹才能解开的流程，并说明它管得住和管不住的地方。">
+<style>
+/* 布局：单栏短文，一张对比图为主，文字只做图的旁白 */
+:root {
+  --bg: #f3f5f7;
+  --surface: #ffffff;
+  --ink: #14202b;
+  --muted: #5a6875;
+  --line: #cdd5dc;
+  --accent: #0b6e63;
+  --danger: #b3261e;
+  --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f161c; --surface: #172129; --ink: #e4eaef; --muted: #93a1ad;
+    --line: #2f3d48; --accent: #45c9b8; --danger: #ff8f84;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f161c; --surface: #172129; --ink: #e4eaef; --muted: #93a1ad;
+  --line: #2f3d48; --accent: #45c9b8; --danger: #ff8f84;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 17px; line-height: 1.8; }
+main { max-width: 920px; margin: 0 auto; padding: 44px 20px 80px; display: flex; flex-direction: column; gap: 40px; }
+h1 { font-size: 30px; line-height: 1.3; margin: 0 0 10px; text-wrap: balance; }
+h2 { font-size: 20px; line-height: 1.4; margin: 0; text-wrap: balance; }
+p { margin: 0; max-width: 38em; }
+.lede { color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 14px; }
+figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 20px 16px 16px; }
+.scroll { overflow-x: auto; }
+figure svg { display: block; width: 100%; min-width: 720px; height: auto; color: var(--ink); }
+figcaption { margin-top: 14px; font-size: 14.5px; color: var(--muted); max-width: 44em; }
+svg text { font-family: var(--font-body); font-size: 12.5px; fill: currentColor; }
+svg .t-title { font-size: 14px; font-weight: 600; }
+svg .t-sub { font-size: 11.5px; fill: var(--muted); }
+svg .t-acc { fill: var(--accent); }
+svg .t-bad { fill: var(--danger); }
+svg .bx { fill: var(--bg); stroke: currentColor; stroke-width: 1.2; }
+svg .bx-acc { fill: var(--bg); stroke: var(--accent); stroke-width: 2; }
+svg .bx-bad { fill: var(--bg); stroke: var(--danger); stroke-width: 1.4; }
+svg .ln { fill: none; stroke: currentColor; stroke-width: 1.3; }
+svg .ln-acc { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+svg .ln-bad { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+svg .dash { stroke-dasharray: 5 4; }
+svg .mk { fill: currentColor; }
+svg .mk-acc { fill: var(--accent); }
+svg .mk-bad { fill: var(--danger); }
+.cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+.card h3 { margin: 0 0 6px; font-size: 16px; }
+.card.yes { border-left: 4px solid var(--accent); }
+.card.no { border-left: 4px solid var(--danger); }
+.card ul { margin: 0; padding-left: 18px; font-size: 15.5px; line-height: 1.7; }
+ol.steps { margin: 0; padding-left: 22px; max-width: 38em; }
+ol.steps li + li { margin-top: 6px; }
+.note { font-size: 15px; color: var(--muted); border-left: 3px solid var(--line); padding-left: 14px; }
+code { font-family: var(--font-mono); font-size: 0.88em; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+@media (max-width: 720px) { h1 { font-size: 25px; } .cards { grid-template-columns: 1fr; } main { padding-top: 30px; } }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>给主密钥加一把指纹锁</h1>
+  <p class="lede">kvault 里所有密钥，都靠一把「主密钥」锁着。主密钥要是被人拿走，其他的就全开了。这页讲的是怎么让主密钥必须按你的指纹才能用。</p>
+</header>
+
+<section>
+  <h2>一张图看懂</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 880 430" role="img" aria-label="上半部分：现在主密钥是明文，kvault 能读，恶意脚本也能读走。下半部分：主密钥变成密文存在磁盘上，解锁的钥匙在安全芯片里取不出来，芯片只有在你按指纹之后才解开并把主密钥交给 kvault；恶意脚本只能拿到密文，解不开。">
+      <defs>
+        <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-acc" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="mb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-bad" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+
+      <!-- 现在 -->
+      <text class="t-title" x="30" y="20">现在：主密钥像放在抽屉里，家里谁都能拿</text>
+      <rect class="bx" x="30" y="40" width="130" height="50" rx="5"/>
+      <text class="t-title" x="95" y="70" text-anchor="middle">kvault</text>
+      <rect class="bx-bad" x="30" y="110" width="130" height="50" rx="5"/>
+      <text class="t-title t-bad" x="95" y="140" text-anchor="middle">恶意脚本</text>
+      <rect class="bx" x="530" y="68" width="170" height="64" rx="5"/>
+      <text class="t-title" x="615" y="96" text-anchor="middle">主密钥</text>
+      <text class="t-sub" x="615" y="114" text-anchor="middle">明文，能读就能复制</text>
+      <line class="ln" x1="160" y1="65" x2="530" y2="90" marker-end="url(#m)"/>
+      <text x="345" y="66" text-anchor="middle">读取</text>
+      <line class="ln-bad" x1="160" y1="135" x2="530" y2="112" marker-end="url(#mb)"/>
+      <text class="t-bad" x="345" y="142" text-anchor="middle">也能读走</text>
+
+      <!-- 加锁之后 -->
+      <text class="t-title" x="30" y="204">加锁之后：主密钥锁进箱子，钥匙在芯片里，芯片只认你的指纹</text>
+      <rect class="bx" x="30" y="250" width="130" height="60" rx="5"/>
+      <text class="t-title" x="95" y="285" text-anchor="middle">kvault</text>
+      <rect class="bx" x="260" y="250" width="170" height="60" rx="5"/>
+      <text class="t-title" x="345" y="276" text-anchor="middle">锁着的主密钥</text>
+      <text class="t-sub" x="345" y="294" text-anchor="middle">磁盘上只有密文</text>
+      <rect class="bx-acc" x="530" y="250" width="170" height="60" rx="5"/>
+      <text class="t-title t-acc" x="615" y="276" text-anchor="middle">安全芯片</text>
+      <text class="t-sub" x="615" y="294" text-anchor="middle">钥匙在里面，取不出来</text>
+      <rect class="bx" x="790" y="250" width="70" height="60" rx="5"/>
+      <text class="t-title" x="825" y="276" text-anchor="middle">你</text>
+      <text class="t-sub" x="825" y="294" text-anchor="middle">按指纹</text>
+
+      <line class="ln" x1="160" y1="268" x2="260" y2="268" marker-end="url(#m)"/>
+      <text x="210" y="261" text-anchor="middle">① 要主密钥</text>
+      <line class="ln" x1="430" y1="268" x2="530" y2="268" marker-end="url(#m)"/>
+      <text x="480" y="261" text-anchor="middle">② 请芯片开锁</text>
+      <line class="ln" x1="700" y1="268" x2="790" y2="268" marker-end="url(#m)"/>
+      <text x="745" y="261" text-anchor="middle">③ 要指纹</text>
+      <line class="ln-acc" x1="790" y1="294" x2="700" y2="294" marker-end="url(#ma)"/>
+      <text class="t-acc" x="745" y="311" text-anchor="middle">④ 按下</text>
+      <path class="ln-acc" d="M615 250V230H95V250" marker-end="url(#ma)"/>
+      <text class="t-acc" x="355" y="224" text-anchor="middle">⑤ 芯片开锁，把主密钥交给 kvault</text>
+
+      <rect class="bx-bad" x="30" y="362" width="130" height="50" rx="5"/>
+      <text class="t-title t-bad" x="95" y="392" text-anchor="middle">恶意脚本</text>
+      <path class="ln-bad dash" d="M160 387H345V310" marker-end="url(#mb)"/>
+      <text class="t-bad" x="360" y="380">只能拿到密文</text>
+      <text class="t-bad" x="360" y="398">没有你的指纹，芯片不给开</text>
+    </svg>
+    </div>
+    <figcaption>上：现在主密钥是一段普通数据，能读到它的程序就能复制走。下：磁盘上只留密文，开锁的钥匙在安全芯片里，连系统和你本人都取不出来，只能请芯片「帮忙开一下」，而芯片每次都先要指纹。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>三样东西各是什么</h2>
+  <ol class="steps">
+    <li><strong>安全芯片</strong>：Mac 里一块独立的小芯片（Secure Enclave）。在它里面生成的钥匙永远出不来，只能交东西进去让它算，再把结果拿回来。可以规定「每次用之前必须按指纹」，这条规矩由芯片自己把守，软件绕不过去。</li>
+    <li><strong>age 和 age-plugin-se</strong>：两个现成的开源小工具。age 只会一件事，加密和解密文件；后面那个是它的插件，让它用安全芯片里的钥匙来干这件事。有了它们，上图的锁不用自己写代码。</li>
+    <li><strong>kvault 的「外部命令」开关</strong>：kvault 可以不自己保存主密钥，而是每次需要时运行一条你指定的命令，把命令吐出来的结果当主密钥。把这条命令设成「让 age 解密那个文件」，两边就接上了。</li>
+  </ol>
+</section>
+
+<section>
+  <h2>接上之后，你会感觉到什么</h2>
+  <ol class="steps">
+    <li>启动 kvault 时，屏幕弹出指纹提示。按了才能起来。</li>
+    <li>添加或删除密钥、给 agent 发令牌，每次也会弹一次，因为这些操作同样要用主密钥。</li>
+    <li>别的程序想偷主密钥，只能偷到一个打不开的密文文件。</li>
+  </ol>
+</section>
+
+<section>
+  <h2>它管得住的，和管不住的</h2>
+  <div class="cards">
+    <div class="card yes">
+      <h3>管得住</h3>
+      <ul>
+        <li>同一台电脑上别的程序偷读主密钥</li>
+        <li>硬盘或备份被人拷走</li>
+        <li>有人趁你不在，偷偷改密钥库</li>
+      </ul>
+    </div>
+    <div class="card no">
+      <h3>管不住</h3>
+      <ul>
+        <li>kvault 启动之后：主密钥已经在它的内存里，运行期间不再要指纹</li>
+        <li>审批操作：它不需要主密钥，要另外加指纹才算补上</li>
+        <li>没人在场的机器：重启后得有人来按指纹，所以不适合服务器</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>哪些电脑能用</h2>
+  <p>需要有安全芯片：Apple 芯片的 Mac，以及 2018 到 2020 年带 T2 芯片的 Intel Mac。更老的 Intel Mac 没有这块芯片，用不了。</p>
+  <p class="note">说明：这个办法目前是「按道理可行」。本项目还没有实际装这两个工具跑过一遍，弹窗能否正常出现、命令参数是否完全对得上，都要验证后才算数。</p>
+</section>
+
+</main>
+</body>
+</html>

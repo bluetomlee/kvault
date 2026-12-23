@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kvault 架构设计</title>
+<meta name="description" content="kvault 的架构设计说明，一个面向 AI agent 的密钥服务。页面用两张示意图对比 Vault 与 kvault 的密钥流向，并展示一次请求在 kvault 内部经过的认证、策略、解密、注入、脱敏、审计六步。还包含威胁对照表、四期的完成情况、5 轮验收和 20 轮对抗测试的结果，以及已知局限。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* 布局：单栏文档，图在前、表在后；等宽字只用于编号、令牌和代码 */
+:root {
+  --bg: #f3f5f7;
+  --surface: #ffffff;
+  --ink: #14202b;
+  --muted: #5a6875;
+  --line: #cdd5dc;
+  --accent: #0b6e63;
+  --danger: #b3261e;
+  --font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f161c;
+    --surface: #172129;
+    --ink: #e4eaef;
+    --muted: #93a1ad;
+    --line: #2f3d48;
+    --accent: #45c9b8;
+    --danger: #ff8f84;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f161c;
+  --surface: #172129;
+  --ink: #e4eaef;
+  --muted: #93a1ad;
+  --line: #2f3d48;
+  --accent: #45c9b8;
+  --danger: #ff8f84;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.75;
+}
+main {
+  max-width: 940px;
+  margin: 0 auto;
+  padding: 48px 20px 80px;
+  display: flex;
+  flex-direction: column;
+  gap: 44px;
+}
+header { display: flex; flex-direction: column; gap: 12px; }
+.kicker {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--accent);
+  letter-spacing: 0.04em;
+}
+h1 { font-size: 32px; line-height: 1.25; margin: 0; text-wrap: balance; }
+h2 { font-size: 20px; line-height: 1.35; margin: 0 0 12px; text-wrap: balance; }
+p { margin: 0; max-width: 40em; }
+.lede { color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 14px; }
+section > h2 { margin-bottom: 0; }
+code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+figure {
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 20px 16px 16px;
+}
+.scroll { overflow-x: auto; }
+figure svg { display: block; width: 100%; min-width: 720px; height: auto; color: var(--ink); }
+figcaption { margin-top: 14px; font-size: 14px; color: var(--muted); max-width: 46em; }
+/* SVG 元素样式 */
+svg text { font-family: var(--font-body); font-size: 12.5px; fill: currentColor; }
+svg .t-title { font-size: 14px; font-weight: 600; }
+svg .t-sub { font-size: 11.5px; fill: var(--muted); }
+svg .t-mono { font-family: var(--font-mono); }
+svg .t-acc { fill: var(--accent); }
+svg .t-bad { fill: var(--danger); }
+svg .bx { fill: var(--bg); stroke: currentColor; stroke-width: 1.2; }
+svg .bx-acc { fill: var(--bg); stroke: var(--accent); stroke-width: 2; }
+svg .zone { fill: none; stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 6 5; }
+svg .ln { fill: none; stroke: currentColor; stroke-width: 1.3; }
+svg .ln-acc { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+svg .ln-bad { fill: none; stroke: var(--danger); stroke-width: 1.5; }
+svg .dash { stroke-dasharray: 5 4; }
+svg .mk { fill: currentColor; }
+svg .mk-acc { fill: var(--accent); }
+svg .mk-bad { fill: var(--danger); }
+table { width: 100%; border-collapse: collapse; font-size: 14.5px; line-height: 1.6; min-width: 640px; }
+th, td { text-align: left; vertical-align: top; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 13px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+td:first-child { font-weight: 600; width: 28%; }
+td:nth-child(2) { color: var(--muted); width: 30%; }
+tr:last-child td { border-bottom: 0; }
+.tablewrap { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
+.phases { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+.phase { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px 18px; }
+.phase.now { border-color: var(--accent); border-width: 2px; }
+.phase h3 { margin: 0 0 2px; font-size: 16px; }
+.phase .when { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.phase.now .when { color: var(--accent); }
+.phase ul { margin: 10px 0 0; padding-left: 18px; font-size: 14.5px; line-height: 1.65; }
+.limits { margin: 0; padding-left: 20px; max-width: 42em; }
+.limits li + li { margin-top: 6px; }
+@media (max-width: 720px) {
+  h1 { font-size: 26px; }
+  .phases { grid-template-columns: 1fr; }
+  main { padding-top: 32px; gap: 36px; }
+}
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <div class="kicker">kvault / 架构设计</div>
+  <h1>让 agent 能用密钥，但永远拿不到密钥</h1>
+  <p class="lede">「比 Vault 安全 100 倍」没法用数字证明。能证明的是：Vault 挡不住的几类 agent 泄露路径，kvault 从结构上堵死。核心保证只有一条：密钥只会发往它绑定的域名。下面两张图说明差别在哪、请求怎么走。</p>
+</header>
+
+<section>
+  <h2>差别在于明文交给谁</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 880 372" role="img" aria-label="Vault 把明文密钥返回给 agent，agent 可以把它发往任何主机；kvault 不返回明文，只在发往已绑定上游的请求里注入密钥，并把响应脱敏后交还 agent。">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="a1acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-acc" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="a1bad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-bad" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+
+      <!-- 行 A：Vault -->
+      <text class="t-title" x="30" y="18">Vault：把明文交给调用方</text>
+      <rect class="bx" x="30" y="70" width="160" height="60" rx="5"/>
+      <text class="t-title" x="110" y="96" text-anchor="middle">Agent</text>
+      <text class="t-sub" x="110" y="114" text-anchor="middle">含 LLM 上下文</text>
+      <rect class="bx" x="360" y="70" width="160" height="60" rx="5"/>
+      <text class="t-title" x="440" y="105" text-anchor="middle">Vault</text>
+      <rect class="bx" x="690" y="70" width="160" height="60" rx="5"/>
+      <text class="t-title" x="770" y="96" text-anchor="middle">任意主机</text>
+      <text class="t-sub" x="770" y="114" text-anchor="middle">包括攻击者的</text>
+
+      <line class="ln" x1="190" y1="88" x2="360" y2="88" marker-end="url(#a1)"/>
+      <text x="275" y="81" text-anchor="middle">① 凭令牌读取</text>
+      <line class="ln-bad" x1="360" y1="112" x2="190" y2="112" marker-end="url(#a1bad)"/>
+      <text class="t-bad" x="275" y="129" text-anchor="middle">② 返回明文密钥</text>
+      <path class="ln-bad dash" d="M110 70V44H770V70" marker-end="url(#a1bad)"/>
+      <text class="t-bad" x="440" y="37" text-anchor="middle">③ 被提示词注入后，明文可以发往任何地方</text>
+
+      <!-- 行 B：kvault -->
+      <text class="t-title" x="30" y="196">kvault：只代为使用，不交出明文</text>
+      <rect class="bx" x="30" y="222" width="160" height="60" rx="5"/>
+      <text class="t-title" x="110" y="248" text-anchor="middle">Agent</text>
+      <text class="t-sub" x="110" y="266" text-anchor="middle">含 LLM 上下文</text>
+      <rect class="bx-acc" x="360" y="222" width="160" height="60" rx="5"/>
+      <text class="t-title t-acc" x="440" y="248" text-anchor="middle">kvault 代理</text>
+      <text class="t-sub" x="440" y="266" text-anchor="middle">明文只在这里出现</text>
+      <rect class="bx" x="690" y="222" width="160" height="60" rx="5"/>
+      <text class="t-title" x="770" y="248" text-anchor="middle">已绑定的上游</text>
+      <text class="t-sub t-mono" x="770" y="266" text-anchor="middle">api.example.com</text>
+
+      <line class="ln" x1="190" y1="240" x2="360" y2="240" marker-end="url(#a1)"/>
+      <text x="275" y="233" text-anchor="middle">① 请求里只有占位符</text>
+      <line class="ln-acc" x1="520" y1="240" x2="690" y2="240" marker-end="url(#a1acc)"/>
+      <text class="t-acc" x="605" y="233" text-anchor="middle">② 注入真实密钥</text>
+      <line class="ln" x1="690" y1="264" x2="520" y2="264" marker-end="url(#a1)"/>
+      <text x="605" y="281" text-anchor="middle">③ 响应</text>
+      <line class="ln" x1="360" y1="264" x2="190" y2="264" marker-end="url(#a1)"/>
+      <text x="275" y="281" text-anchor="middle">④ 脱敏后的响应</text>
+
+      <path class="ln dash" d="M110 282V326H640"/>
+      <path class="ln-bad" d="M634 319L648 333M648 319L634 333"/>
+      <text x="375" y="346" text-anchor="middle">发往未绑定的主机：不注入。agent 手里没有明文可以带走</text>
+    </svg>
+    </div>
+    <figcaption>上：Vault 认证通过后返回明文，之后密钥去向不受控。下：kvault 没有「读取密钥」这个接口，密钥只出现在发往绑定域名的那一次出站请求里。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>一次请求在 kvault 内部经过的六步</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 900 350" role="img" aria-label="请求从 agent 进入 kvault，依次经过认证、策略、解密、注入四步后发往上游；响应经过脱敏和审计两步后返回 agent。主密钥和加密存储只供解密一步使用。">
+      <defs>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0 0L10 5L0 10z"/></marker>
+        <marker id="a2acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-acc" d="M0 0L10 5L0 10z"/></marker>
+      </defs>
+
+      <rect class="zone" x="180" y="24" width="510" height="306" rx="8"/>
+      <text class="t-title t-acc" x="196" y="48">kvault 进程（可信边界）</text>
+
+      <!-- 存储 -->
+      <rect class="bx" x="372" y="62" width="108" height="42" rx="5"/>
+      <text x="426" y="80" text-anchor="middle">主密钥</text>
+      <text class="t-sub" x="426" y="96" text-anchor="middle">Keychain / KMS</text>
+      <rect class="bx" x="500" y="62" width="130" height="42" rx="5"/>
+      <text x="565" y="80" text-anchor="middle">加密存储</text>
+      <text class="t-sub" x="565" y="96" text-anchor="middle">密文 + 绑定策略</text>
+      <line class="ln" x1="462" y1="104" x2="462" y2="150" marker-end="url(#a2)"/>
+      <text class="t-sub" x="456" y="132" text-anchor="end">密钥</text>
+      <line class="ln" x1="518" y1="104" x2="518" y2="150" marker-end="url(#a2)"/>
+      <text class="t-sub" x="524" y="132">密文</text>
+
+      <!-- Agent 与上游 -->
+      <rect class="bx" x="20" y="140" width="120" height="130" rx="5"/>
+      <text class="t-title" x="80" y="196" text-anchor="middle">Agent</text>
+      <text class="t-sub" x="80" y="216" text-anchor="middle">只持有</text>
+      <text class="t-sub t-mono" x="80" y="232" text-anchor="middle">kva_ 令牌</text>
+      <rect class="bx" x="770" y="140" width="120" height="130" rx="5"/>
+      <text class="t-title" x="830" y="202" text-anchor="middle">上游 API</text>
+      <text class="t-sub" x="830" y="222" text-anchor="middle">已绑定的域名</text>
+
+      <!-- 去程 -->
+      <rect class="bx" x="200" y="150" width="100" height="56" rx="5"/>
+      <text class="t-title" x="250" y="174" text-anchor="middle">① 认证</text>
+      <text class="t-sub" x="250" y="192" text-anchor="middle">令牌哈希比对</text>
+      <rect class="bx" x="320" y="150" width="100" height="56" rx="5"/>
+      <text class="t-title" x="370" y="174" text-anchor="middle">② 策略</text>
+      <text class="t-sub" x="370" y="192" text-anchor="middle">授权 + 域名绑定</text>
+      <rect class="bx" x="440" y="150" width="100" height="56" rx="5"/>
+      <text class="t-title" x="490" y="174" text-anchor="middle">③ 解密</text>
+      <text class="t-sub t-mono" x="490" y="192" text-anchor="middle">AES-256-GCM</text>
+      <rect class="bx-acc" x="560" y="150" width="100" height="56" rx="5"/>
+      <text class="t-title t-acc" x="610" y="174" text-anchor="middle">④ 注入或代签</text>
+      <text class="t-sub" x="610" y="192" text-anchor="middle">仅走已验证 TLS</text>
+
+      <line class="ln" x1="140" y1="178" x2="200" y2="178" marker-end="url(#a2)"/>
+      <text class="t-sub" x="160" y="170" text-anchor="middle">请求</text>
+      <line class="ln" x1="300" y1="178" x2="320" y2="178" marker-end="url(#a2)"/>
+      <line class="ln" x1="420" y1="178" x2="440" y2="178" marker-end="url(#a2)"/>
+      <line class="ln" x1="540" y1="178" x2="560" y2="178" marker-end="url(#a2)"/>
+      <line class="ln-acc" x1="660" y1="178" x2="770" y2="178" marker-end="url(#a2acc)"/>
+      <text class="t-sub t-acc" x="730" y="170" text-anchor="middle">带真实密钥</text>
+
+      <!-- 回程 -->
+      <rect class="bx" x="560" y="232" width="100" height="56" rx="5"/>
+      <text class="t-title" x="610" y="256" text-anchor="middle">⑤ 脱敏</text>
+      <text class="t-sub" x="610" y="274" text-anchor="middle">抹掉回显的密钥</text>
+      <rect class="bx" x="440" y="232" width="100" height="56" rx="5"/>
+      <text class="t-title" x="490" y="256" text-anchor="middle">⑥ 审计</text>
+      <text class="t-sub" x="490" y="274" text-anchor="middle">记录结果</text>
+
+      <line class="ln" x1="770" y1="260" x2="660" y2="260" marker-end="url(#a2)"/>
+      <text class="t-sub" x="730" y="252" text-anchor="middle">响应</text>
+      <line class="ln" x1="560" y1="260" x2="540" y2="260" marker-end="url(#a2)"/>
+      <line class="ln" x1="440" y1="260" x2="140" y2="260" marker-end="url(#a2)"/>
+      <text class="t-sub" x="300" y="252" text-anchor="middle">脱敏后的响应</text>
+    </svg>
+    </div>
+    <figcaption>① 或 ② 任何一步不通过，请求直接被拒绝，不会走到解密。绑定策略（允许的域名、注入方式、规则）参与加密校验，所以即使有人改了存储文件、把密钥改绑到别的域名，③ 也会解密失败。④ 发出之前先写一条审计记录，写不进去就不发；⑥ 再补一条结果。对 AWS SigV4、HMAC 这类不传密钥只传签名的上游，④ 由 kvault 用真密钥重新签名。</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>逐条对照：agent 场景下的泄露路径</h2>
+  <div class="tablewrap">
+  <table>
+    <thead>
+      <tr><th>攻击方式</th><th>Vault 默认用法</th><th>kvault</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>提示词注入，诱导 agent 说出密钥</td><td>明文已在 agent 手里，可以被读出</td><td>没有读取接口，agent 手里只有占位符和自己的令牌</td></tr>
+      <tr><td>诱导 agent 把密钥发到攻击者的域名</td><td>拦不住</td><td>密钥只注入已绑定的域名，并且只走验证过证书的 TLS</td></tr>
+      <tr><td>诱导 agent 用密钥做越权操作</td><td>拿到明文后不受限</td><td>按方法和路径的规则、按 agent 限速、高危请求人工审批</td></tr>
+      <tr><td>上游把密钥回显在响应里</td><td>进入 LLM 上下文和日志</td><td>原文和常见编码形式（Base64、十六进制、URL 编码、JSON 转义）被替换成 <code>[REDACTED]</code>。这是第二层防护，挡不住蓄意变形的上游</td></tr>
+      <tr><td>agent 令牌泄露</td><td>攻击者可取走明文，轮换前一直有效</td><td>攻击者拿不到明文，但在令牌有效期内能做 agent 能做的事。靠三点缩小：默认 24 小时过期、可绑定来源地址、可按任务签发几分钟有效的会话令牌；吊销立即生效</td></tr>
+      <tr><td>篡改存储文件，把密钥改绑到别的域名</td><td>取决于存储后端的访问控制</td><td>绑定策略参与加密校验，另有整文件 HMAC，改动即失效</td></tr>
+      <tr><td>事后追查</td><td>知道谁读过哪个密钥</td><td>知道每一次使用发往哪个域名、哪个路径、返回什么状态</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section>
+  <h2>四期的完成情况</h2>
+  <div class="phases">
+    <div class="phase now">
+      <div class="when">第一期 / 已完成</div>
+      <h3>核心闭环</h3>
+      <ul>
+        <li>加密存储与完整性校验</li>
+        <li>按 agent 发令牌、授权密钥</li>
+        <li>HTTPS 代理注入，绑定域名</li>
+        <li>网关模式，供 SDK 改 base URL</li>
+        <li>响应脱敏、审计日志</li>
+        <li>命令行管理工具</li>
+      </ul>
+    </div>
+    <div class="phase now">
+      <div class="when">第二期 / 已完成</div>
+      <h3>收紧权限</h3>
+      <ul>
+        <li>主密钥放 Keychain 或由外部命令（云 KMS）提供</li>
+        <li>高危请求人工审批</li>
+        <li>按 agent 限速</li>
+        <li>细到方法和路径的规则</li>
+        <li>托管 OAuth 短期令牌</li>
+        <li>SigV4、HMAC 代签，WebSocket 透传</li>
+        <li>令牌默认过期、来源绑定、按任务签发会话令牌</li>
+      </ul>
+    </div>
+    <div class="phase now">
+      <div class="when">第三期 / 已完成，TEE 除外</div>
+      <h3>缩小可信边界</h3>
+      <ul>
+        <li>拆成 keeper（持有主密钥）和 front（面向 agent）两个进程</li>
+        <li>动态凭证：按 agent 签发，到期或停机时回收</li>
+        <li>审计日志哈希链，篡改可检测</li>
+        <li>未做：放进 TEE</li>
+      </ul>
+    </div>
+    <div class="phase now">
+      <div class="when">第四期 / 已完成，可选开启</div>
+      <h3>团队模式</h3>
+      <ul>
+        <li>接入 OIDC 身份提供方登录，按部门和群组授权</li>
+        <li>密钥分档：中档要本人摸安全密钥，高档每次审批，关键档要两个人</li>
+        <li>CI 和定时任务用平台签发的身份换短期会话，不再持有长期密钥</li>
+        <li>诱饵密钥、异常自动冻结、通知和审计外发</li>
+        <li>托管网站登录态；从已有的密钥管理系统按需取值</li>
+        <li>未做：多副本部署、浏览器插件与 YubiKey 序列号核对、管理接口</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>验收与对抗测试的结果</h2>
+  <p>全部功能写完后，由独立的 agent 做了 5 轮验收和 20 轮对抗测试。每一轮都在代码副本上进行，把攻击写成「攻击成功则失败」的测试；修复之后，这些测试留在仓库里作为回归测试。</p>
+  <div class="tablewrap">
+  <table>
+    <thead>
+      <tr><th>轮次</th><th>方式</th><th>结果</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>验收 1–5</td><td>按文档逐条验证功能、团队模式、运维场景，最后一轮核对文档与代码是否一致</td><td>发现的不符项全部修复：会话中途撤销授权不生效、审计日志断行、5 条只做了一半的保证</td></tr>
+      <tr><td>对抗 1–10</td><td>按模块攻击：登录与身份、审批、会话、签名、cookie 托管、脱敏、工作负载身份</td><td>每轮都有突破，均已修复。脱敏引擎因此重写两次</td></tr>
+      <tr><td>对抗 11–15</td><td>协议层与进程拆分、存储与密码学、资源耗尽、本机恶意程序、审批页面</td><td>协议层 31 次攻击零突破；其余四轮共 38 个问题，35 个修复，3 个是文档已写明的边界</td></tr>
+      <tr><td>对抗 16</td><td>完整攻击链：带毒的 AI 工具以一位运维工程师的身份在她的笔记本上运行</td><td>37 次尝试，突破 1 处（伪造一条与她自己的一模一样的授权请求）。已加参照码，登录令牌改为绑定地址</td></tr>
+      <tr><td>对抗 17</td><td>恶意服务端：上游、令牌端点、身份提供方、通知与审计收集端</td><td>35 次攻击，突破 3 处，同属「对外请求会跟随重定向或访问内网地址」。跨 agent 串响应和请求重放均排除</td></tr>
+      <tr><td>对抗 18</td><td>并发与竞态</td><td>41 次尝试，无死锁，10 个问题。最重的是吊销在请求中途不生效、上游轮换覆盖运维刚设的新密钥</td></tr>
+      <tr><td>对抗 19</td><td>性质测试：把文档里的承诺写成不变量，随机生成上百万组配置和请求找反例</td><td>11 条不变量中 6 条有反例，共 12 个问题，全部修复</td></tr>
+      <tr><td>对抗 20</td><td>从头到尾通读全部代码</td><td>2 个高危、2 个中危、4 个低危，全部修复</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p><strong>怎么看这个结果。</strong>第 20 轮在前 19 轮之后仍然找出了两个高危问题，说明 AI 审查的轮数再多也不能当作审计结论。第 20 轮自己的结论是：适合用可以随时更换的密钥做试点；在保护真正重要的东西之前，需要专业团队做一次人工审计和渗透测试。</p>
+</section>
+
+<section>
+  <h2>这套设计仍然守不住的</h2>
+  <ul class="limits">
+    <li><strong>宿主机被完全攻破。</strong>能读 keeper 进程内存或主密钥的人可以拿到明文。</li>
+    <li><strong>在授权范围内滥用。</strong>agent 拿不走密钥，但仍可以用它发规则允许的坏请求。靠规则、限速和审批收紧。</li>
+    <li><strong>令牌在有效期内被盗用。</strong>过期或吊销之前，在允许的来源地址上，谁拿着令牌谁就能用。所以长期令牌只给服务进程并绑定网段，agent 用按任务签发的短期令牌。</li>
+    <li><strong>蓄意配合泄露的上游。</strong>脱敏只认原文和常见编码。上游若把密钥拆开、加密或换一种方式回显，识别不了；WebSocket 握手之后的数据不做脱敏。所以密钥只应绑定到你信得过的域名。</li>
+    <li><strong>回滚存储文件。</strong>能写数据目录的人可以换回一份旧的、仍能通过校验的存储，让已吊销的 agent 复活。审计日志被整个删除或截掉末尾，也要靠外部保存的链头来发现。</li>
+    <li><strong>本机恶意程序可以冒用本人的登录。</strong>登录令牌存在本人机器上，以本人身份运行的程序都读得到。它拿不走令牌去别处用，也过不了需要摸安全密钥的那一步，但没设档位的密钥它可以直接用。所以重要的密钥必须设档位。</li>
+    <li><strong>进程拆分需要操作系统配合。</strong>keeper 和 front 以不同用户运行、目录分开，才是真正的权限边界。</li>
+  </ul>
+</section>
+
+</main>
+</body>
+</html>
