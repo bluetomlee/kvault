@@ -38,6 +38,11 @@ Setup
         limits:
           --rule 'METHODS PATH allow|approve|approve2|deny [where p in a,b and q <= 1]'   repeatable
           --quota 500/d      --tier medium|high|critical      --allow-websocket      --decoy
+          --capture                                 keep credentials the service issues, out of the agent's sight
+  kvault secret set NAME --preset github [--profile readonly]    a well-known service; 'kvault presets' lists them
+  kvault import .env [--prefix NAME/] [--profile github=readonly] [--dry-run]
+                                             move the keys in a .env file into kvault, leave stand-ins behind
+  kvault secret adopt captured/NAME --as NAME [--header H --format F | --kind sigv4]
   kvault secret rules NAME                   show the rules
   kvault secret rules NAME --rule '...'...   replace them        --clear   remove them all
   kvault secret ls | rm NAME
@@ -73,9 +78,17 @@ Team setup (all optional; without it kvault is a single-user tool)
   kvault passkey ls | rm EMAIL
   kvault freeze NAME | unfreeze NAME      an agent name, or user:EMAIL
 
-For people
+Run a command through kvault
+  kvault run [--sandbox] [--allow SECRET[,..]] [--ttl 30m] [--label NAME] -- COMMAND...
+        The command gets a session token that ends when it does. With a kvault
+        serving on this machine nothing else is needed; with 'kvault login'
+        the session is yours on the team's kvault.
+        --sandbox (macOS)   the command can reach the network only through kvault, cannot read
+                            where credentials are kept, and can write only below the current directory
+          --write DIR  --hide PATH  --show PATH  --port N  --allow-listen  --allow-keychain
+          --read-only  --keep-env NAME
   kvault login --server https://kvault.example.com [--ca ca.pem]
-  kvault run [--allow SECRET[,..]] [--ttl 30m] [--label NAME] -- COMMAND...   run a command with a session token
+  kvault settings scan block|report|off      refuse (or record) requests in which an agent sends a credential
 
 Operate
   kvault approvals            list requests waiting for approval
@@ -95,6 +108,10 @@ Data lives in $KVAULT_HOME (default ~/.kvault).
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var ce childExit
+		if errors.As(err, &ce) {
+			os.Exit(ce.code) // the command's own status, without comment
+		}
 		fmt.Fprintln(os.Stderr, "kvault:", err)
 		os.Exit(1)
 	}
@@ -131,7 +148,13 @@ func run(args []string) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if _, err := InitStore(dir, Config{KeySource: *src}); err != nil {
+		st, err := InitStore(dir, Config{KeySource: *src})
+		if err != nil {
+			return err
+		}
+		// A new store starts with outbound scanning on. An existing one is
+		// left as it is: `kvault settings scan` changes it.
+		if err := st.UpdateSettings(func(s *Settings) error { s.Scan = "block"; return nil }); err != nil {
 			return err
 		}
 		if _, err := LoadOrCreateCA(dir); err != nil {
@@ -141,6 +164,10 @@ func run(args []string) error {
 		return nil
 	case "secret":
 		return runSecret(dir, args[1:])
+	case "presets":
+		return runPresets(os.Stdout)
+	case "import":
+		return runImport(dir, args[1:])
 	case "agent":
 		return runAgent(dir, args[1:])
 	case "serve", "keeper":
@@ -233,7 +260,7 @@ func stty(arg string) {
 
 func runSecret(dir string, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: kvault secret set|rules|ls|rm")
+		return errors.New("usage: kvault secret set|rules|ls|rm|adopt")
 	}
 	st, err := OpenStore(dir)
 	if err != nil {
@@ -252,11 +279,41 @@ func runSecret(dir string, args []string) error {
 		quota := fs.String("quota", "", "how often one agent may use it, e.g. 500/d")
 		decoy := fs.Bool("decoy", false, "a trap: anyone using this secret is frozen and reported")
 		upgrade := fs.Bool("allow-websocket", false, "let this secret be used on WebSocket upgrades (nothing is scrubbed after the handshake)")
+		presetName := fs.String("preset", "", "a well-known service: sets the host and header (see `kvault presets`)")
+		profile := fs.String("profile", "", "with --preset: one of its ready-made sets of rules")
+		capture := fs.Bool("capture", false, "take credentials the upstream issues out of its responses, and keep them")
 		var rules ruleFlag
 		fs.Var(&rules, "rule", "usage rule, repeatable")
 		name, err := nameAndFlags(fs, args[1:])
 		if err != nil {
 			return err
+		}
+		if *presetName != "" {
+			p := findPreset(*presetName)
+			if p == nil {
+				return fmt.Errorf("no preset named %q; see `kvault presets`", *presetName)
+			}
+			if *kind != "" || *queryParam != "" {
+				return errors.New("--preset sets how the key is sent; it does not go with --kind or --query-param")
+			}
+			if *hosts == "" {
+				*hosts = strings.Join(p.Hosts, ",")
+			}
+			if *header == "" {
+				*header, *format = p.Header, p.Format
+			}
+			pr, err := p.rules(*profile)
+			if err != nil {
+				return err
+			}
+			if len(pr) > 0 && len(rules) > 0 {
+				return errors.New("give either --profile or --rule, not both")
+			}
+			if len(pr) > 0 {
+				rules = pr
+			}
+		} else if *profile != "" {
+			return errors.New("--profile goes with --preset")
 		}
 		from := ""
 		if *fromCmd {
@@ -271,7 +328,7 @@ func runSecret(dir string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := st.SetSecret(SecretSpec{Name: name, Kind: *kind, Value: val, Hosts: splitList(*hosts), Header: *header, Format: *format, Rules: rules, Upgrade: *upgrade, Tier: *tier, Decoy: *decoy, Query: *queryParam, Quota: *quota, From: from}); err != nil {
+		if err := st.SetSecret(SecretSpec{Name: name, Kind: *kind, Value: val, Hosts: splitList(*hosts), Header: *header, Format: *format, Rules: rules, Upgrade: *upgrade, Tier: *tier, Decoy: *decoy, Query: *queryParam, Quota: *quota, From: from, Capture: *capture}); err != nil {
 			return err
 		}
 		fmt.Println("stored", name)
@@ -346,6 +403,9 @@ func runSecret(dir string, args []string) error {
 			if s.Upgrade {
 				inj += " [websocket]"
 			}
+			if s.Capture {
+				inj += " [capture]"
+			}
 			if s.Tier != "" {
 				kind += "/" + s.Tier
 			}
@@ -362,6 +422,70 @@ func runSecret(dir string, args []string) error {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.Name, kind, strings.Join(s.Hosts, ","), inj, strings.Join(rs, "; "))
 		}
 		tw.Flush()
+	case "adopt":
+		// A credential an upstream issued and kvault took out of the
+		// response becomes a secret like any other, without anyone seeing it.
+		fs := flag.NewFlagSet("secret adopt", flag.ContinueOnError)
+		as := fs.String("as", "", "the new secret's name")
+		hosts := fs.String("host", "", "comma-separated hosts (default: where it was captured)")
+		header := fs.String("header", "", "request header to inject automatically")
+		format := fs.String("format", "{}", "header value template, {} is the secret")
+		kind := fs.String("kind", "", "sigv4 for a captured AWS key; empty for a value sent in a header")
+		region := fs.String("region", "", "with --kind sigv4: the region to sign for")
+		service := fs.String("service", "", "with --kind sigv4: the service to sign for")
+		name, err := nameAndFlags(fs, args[1:])
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(name, capturePrefix) {
+			return errors.New("only captured/... secrets can be adopted")
+		}
+		if *as == "" || strings.HasPrefix(*as, capturePrefix) {
+			return errors.New("--as NAME is required, and may not start with captured/")
+		}
+		if *kind != "" && *kind != "sigv4" {
+			return errors.New("--kind may only be sigv4")
+		}
+		var old *Secret
+		for _, s := range st.ListSecrets() {
+			if s.Name == name {
+				old = s
+			}
+		}
+		if old == nil {
+			return fmt.Errorf("no secret named %q", name)
+		}
+		if st.HasSecret(*as) {
+			return fmt.Errorf("a secret named %q already exists", *as)
+		}
+		value, err := st.Reveal(old)
+		if err != nil {
+			return err
+		}
+		if *kind == "sigv4" {
+			var spec sigv4Spec
+			if json.Unmarshal(value, &spec) != nil || spec.AccessKeyID == "" {
+				return errors.New("this captured value is not an AWS key pair")
+			}
+			if *region != "" {
+				spec.Region = *region
+			}
+			if *service != "" {
+				spec.Service = *service
+			}
+			value, _ = json.Marshal(spec)
+		}
+		h := old.Hosts
+		if *hosts != "" {
+			h = splitList(*hosts)
+		}
+		if err := st.SetSecret(SecretSpec{Name: *as, Kind: *kind, Value: value, Hosts: h, Header: *header, Format: *format}); err != nil {
+			return err
+		}
+		if err := st.DeleteSecret(name); err != nil {
+			return err
+		}
+		fmt.Printf("%s is now %s\n", name, *as)
 	case "rm":
 		if len(args) < 2 {
 			return errors.New("a name is required")
@@ -581,7 +705,11 @@ func runCore(dir, mode string, args []string) error {
 		return err
 	}
 	defer os.Remove(filepath.Join(dir, "admin.sock"))
-	servers := map[*http.Server]net.Listener{{Handler: adminHandler(approvals, st)}: adminLn}
+	adminListen, adminTLS := *listen, *tlsName
+	if mode == "keeper" {
+		adminListen, adminTLS = "", ""
+	}
+	servers := map[*http.Server]net.Listener{{Handler: adminAPI(core, adminListen, adminTLS)}: adminLn}
 
 	if mode == "keeper" {
 		sock := *sockPath
@@ -735,4 +863,72 @@ func lockInstance(dir string) (func(), error) {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
+}
+
+// runImport moves the keys in a .env file into kvault and leaves stand-ins
+// in their place. The secrets are stored first and the file rewritten
+// second, so a failure half-way loses nothing.
+func runImport(dir string, args []string) error {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	prefix := fs.String("prefix", "", "put the new secrets under this name, e.g. myapp/")
+	dry := fs.Bool("dry-run", false, "say what would be done and change nothing")
+	var profiles listFlag
+	fs.Var(&profiles, "profile", "rules for one of the imported services, as preset=profile; repeatable")
+	path, err := nameAndFlags(fs, args)
+	if err != nil {
+		return errors.New("usage: kvault import FILE [--prefix NAME/] [--profile github=readonly] [--dry-run]")
+	}
+	prof := map[string]string{}
+	for _, p := range profiles {
+		name, val, ok := strings.Cut(p, "=")
+		if pr := findPreset(name); !ok || pr == nil {
+			return fmt.Errorf("--profile %s: want preset=profile, with a preset from `kvault presets`", p)
+		} else if _, err := pr.rules(val); err != nil {
+			return err
+		}
+		prof[name] = val
+	}
+	st, err := OpenStore(dir)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	plan, err := planImport(data, *prefix, st.HasSecret)
+	if err != nil {
+		return err
+	}
+	for _, m := range plan.moves {
+		rules, _ := m.preset.rules(prof[m.preset.Name])
+		what := "any request"
+		if len(rules) > 0 {
+			what = "profile " + prof[m.preset.Name]
+		}
+		fmt.Printf("%s -> secret %s (%s, %s)\n", m.key, m.name, strings.Join(m.preset.Hosts, ","), what)
+		if *dry {
+			continue
+		}
+		value := plan.lines[m.line].value
+		if err := st.SetSecret(SecretSpec{Name: m.name, Value: []byte(value), Hosts: m.preset.Hosts, Header: m.preset.Header, Format: m.preset.Format, Rules: rules}); err != nil {
+			return fmt.Errorf("%s: %w (nothing in %s was changed)", m.key, err, path)
+		}
+	}
+	for _, s := range plan.skipped {
+		fmt.Fprintln(os.Stderr, "left as it is: "+s)
+	}
+	if len(plan.moves) == 0 {
+		fmt.Println("nothing to move")
+		return nil
+	}
+	if *dry {
+		return nil
+	}
+	if err := replaceFile(path, plan.rewritten(len(data) > 0 && data[len(data)-1] == '\n')); err != nil {
+		return fmt.Errorf("the secrets are stored, but %s could not be rewritten and still holds the real values: %w", path, err)
+	}
+	fmt.Printf("%s now holds stand-ins for %d key(s). The real values are in kvault only.\n", path, len(plan.moves))
+	fmt.Fprintln(os.Stderr, "If this file was ever committed, copied or backed up, the old values are still out there: have them changed.")
+	return nil
 }

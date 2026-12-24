@@ -15,3 +15,15 @@ Of most interest: anything that lets an agent obtain a secret's value, use a sec
 The README lists known limits under "What malware on a machine still gets", "Not built yet" and "What this does not protect against". A report that shows one of them is worse than described is welcome.
 
 kvault has not had a professional security audit.
+
+## Checking a binary
+
+`./build.sh` builds without paths, timestamps or build IDs. With the same source and Go version, `./build.sh verify` prints the same checksum on any machine. Compare `dist/SHA256SUMS` with what you were given before running a binary someone else built.
+
+## Running the attack tests
+
+```sh
+go test -race ./...
+```
+
+The files named `redteam_test.go`, `adv*_test.go` and `round*_test.go` hold the attacks that were tried, each written so that it fails if the attack works. `phase5_test.go` runs real commands inside the macOS sandbox and tries each way out. `THREAT_MODEL.md` says what is and is not defended.

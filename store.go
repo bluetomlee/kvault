@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -86,7 +87,10 @@ type Secret struct {
 	// From "command" means the stored value is not the secret but a shell
 	// command that fetches it from wherever it really lives (an existing
 	// secret manager). kvault then keeps no copy at rest.
-	From    string    `json:"from,omitempty"`
+	From string `json:"from,omitempty"`
+	// Capture takes credentials the upstream issues out of its responses
+	// before the agent sees them, and keeps them.
+	Capture bool      `json:"capture,omitempty"`
 	Nonce   []byte    `json:"nonce"`
 	Cipher  []byte    `json:"cipher"`
 	Created time.Time `json:"created"`
@@ -98,10 +102,16 @@ func (sec *Secret) aad() []byte {
 		b, _ := json.Marshal(sec.Rules)
 		rules = string(b)
 	}
-	return []byte(strings.Join([]string{
+	parts := []string{
 		"kvault-secret-v1", sec.Name, sec.Kind, strings.Join(sec.Hosts, ","), sec.Header, sec.Format, rules,
 		strconv.FormatBool(sec.Upgrade), sec.Tier, strconv.FormatBool(sec.Decoy), sec.Query, sec.Quota, sec.From,
-	}, "\x00"))
+	}
+	// Added later; left out when unset so that secrets sealed before it
+	// existed still open.
+	if sec.Capture {
+		parts = append(parts, "capture")
+	}
+	return []byte(strings.Join(parts, "\x00"))
 }
 
 // auto reports whether the secret applies to every request to its hosts
@@ -265,6 +275,7 @@ type Store struct {
 	seen     os.FileInfo // the file last loaded or written
 	carryMu  sync.Mutex
 	carry    map[string]*carry // rotated values not yet written down
+	gen      atomic.Uint64     // goes up whenever the contents change
 }
 
 func deriveKey(master []byte, label string) []byte {
@@ -365,6 +376,7 @@ func (s *Store) load() error {
 		p.Agents = map[string]*Agent{}
 	}
 	s.p, s.mtime, s.seen = p, fi.ModTime(), fi
+	s.gen.Add(1)
 	return nil
 }
 
@@ -394,6 +406,7 @@ func (s *Store) save() error {
 		os.Remove(tmp)
 		return werr
 	}
+	s.gen.Add(1)
 	if fi, err := os.Stat(s.path); err == nil {
 		s.mtime, s.seen = fi.ModTime(), fi
 	}
@@ -498,6 +511,7 @@ type SecretSpec struct {
 	Query   string
 	Quota   string
 	From    string
+	Capture bool
 }
 
 // SetSecret encrypts a value and binds it to hosts. If Header is set the
@@ -614,7 +628,7 @@ func (s *Store) SetSecret(in SecretSpec) error {
 	}
 	sec := &Secret{
 		Name: in.Name, Kind: in.Kind, Hosts: hosts, Header: in.Header, Format: in.Format,
-		Rules: in.Rules, Upgrade: in.Upgrade, Tier: in.Tier, Decoy: in.Decoy, Query: in.Query, Quota: in.Quota, From: in.From, Created: time.Now().UTC(),
+		Rules: in.Rules, Upgrade: in.Upgrade, Tier: in.Tier, Decoy: in.Decoy, Query: in.Query, Quota: in.Quota, From: in.From, Capture: in.Capture, Created: time.Now().UTC(),
 	}
 	if len(sec.Rules) == 0 {
 		sec.Rules = nil
@@ -629,6 +643,17 @@ func (s *Store) SetSecret(in SecretSpec) error {
 	defer unlock()
 	s.p.Secrets[in.Name] = sec
 	return s.save()
+}
+
+// generation changes whenever the store's contents do.
+func (s *Store) generation() uint64 { return s.gen.Load() }
+
+// HasSecret reports whether a secret of that name exists.
+func (s *Store) HasSecret(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.p.Secrets[name]
+	return ok
 }
 
 // Reveal decrypts a secret. Only the core calls this; there is no CLI or

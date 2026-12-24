@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -14,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -60,6 +58,11 @@ func runSettings(dir string, args []string) error {
 		fmt.Printf("anomaly: freeze after %d refusals or %d different secrets in 10 minutes (0 = off)\n", s.MaxDenials, s.MaxSecrets)
 		fmt.Println("notify:", strings.Join(s.Notify, ","))
 		fmt.Println("frozen:", strings.Join(s.Frozen, ","))
+		scan := s.Scan
+		if scan == "" {
+			scan = "off"
+		}
+		fmt.Println("scan:", scan)
 		return nil
 	case "origin":
 		if len(args) != 2 {
@@ -227,6 +230,15 @@ func runSettings(dir string, args []string) error {
 			}
 			return nil
 		})
+	case "scan":
+		if len(args) != 2 || (args[1] != "block" && args[1] != "report" && args[1] != "off") {
+			return errors.New("usage: kvault settings scan block|report|off")
+		}
+		mode := args[1]
+		if mode == "off" {
+			mode = ""
+		}
+		return st.UpdateSettings(func(s *Settings) error { s.Scan = mode; return nil })
 	case "notify":
 		urls := []string{}
 		if len(args) > 1 {
@@ -405,99 +417,4 @@ func runLogin(dir string, args []string) error {
 	}
 	fmt.Printf("signed in as %s until %s\n", out.Email, exp.Exp)
 	return nil
-}
-
-// runChild runs a command with a session token that lasts only as long as
-// the command does. Nothing long-lived is written to disk or left in the
-// environment afterwards.
-func runChild(dir string, args []string) error {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	allow := fs.String("allow", "", "secrets to hand to the command (default: everything you are granted)")
-	ttl := fs.Duration("ttl", 30*time.Minute, "how long the token lasts at most")
-	label := fs.String("label", "", "name shown in the audit log")
-	anywhere := fs.Bool("any-address", false, "do not tie the token to this machine's address")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() == 0 {
-		return errors.New("usage: kvault run [--allow a,b] [--ttl 30m] -- COMMAND...")
-	}
-	raw, err := os.ReadFile(clientFile(dir))
-	if err != nil {
-		return errors.New("not signed in: run `kvault login --server URL` first")
-	}
-	var cs clientState
-	if json.Unmarshal(raw, &cs) != nil || cs.Token == "" {
-		return errors.New("client state is damaged: run `kvault login` again")
-	}
-	hc, err := clientHTTP(cs.CA)
-	if err != nil {
-		return err
-	}
-	call := func(method, path string, body any) (*http.Response, error) {
-		var rd io.Reader
-		if body != nil {
-			b, _ := json.Marshal(body)
-			rd = bytes.NewReader(b)
-		}
-		req, _ := http.NewRequest(method, cs.Server+path, rd)
-		req.Header.Set("Authorization", "Bearer "+cs.Token)
-		return hc.Do(req)
-	}
-	// A reference only this terminal knows: if the page asks for a touch,
-	// the item to touch is the one that shows it. Anything else running
-	// with this login can ask too, and its item would look the same.
-	ref := strings.Map(func(r rune) rune {
-		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
-			return r
-		}
-		return 'X'
-	}, strings.ToUpper(randToken(6)))[:6]
-	fmt.Fprintf(os.Stderr, "kvault: requesting a session token. If these secrets need your security key, open %s/app\n        and touch ONLY for the item marked  %s\n", cs.Server, ref)
-	resp, err := call(http.MethodPost, "/v1/sessions", sessionRequest{TTLSeconds: int(ttl.Seconds()), Allow: splitList(*allow), Label: *label, BindCaller: !*anywhere, Reference: ref})
-	if err != nil {
-		return err
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-	var sess struct{ ID, Token string }
-	if resp.StatusCode != http.StatusCreated || json.Unmarshal(b, &sess) != nil {
-		return fmt.Errorf("could not get a session token: %s", strings.TrimSpace(string(b)))
-	}
-	defer func() {
-		if r, err := call(http.MethodDelete, "/v1/sessions/"+sess.ID, nil); err == nil {
-			r.Body.Close()
-		}
-	}()
-	// The CA that signs intercepted connections, plus the system roots.
-	caResp, err := hc.Get(cs.Server + "/ca.pem")
-	if err != nil {
-		return err
-	}
-	caPEM, _ := io.ReadAll(io.LimitReader(caResp.Body, 1<<20))
-	caResp.Body.Close()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	caPath, bundle := filepath.Join(dir, "server-ca.pem"), filepath.Join(dir, "server-ca-bundle.pem")
-	os.Remove(caPath)
-	writeNew(caPath, caPEM, 0o644)
-	sys, _ := os.ReadFile("/etc/ssl/cert.pem")
-	if len(sys) == 0 {
-		sys, _ = os.ReadFile("/etc/ssl/certs/ca-certificates.crt")
-	}
-	os.Remove(bundle)
-	writeNew(bundle, append(append(sys, '\n'), caPEM...), 0o644)
-	su, _ := url.Parse(cs.Server)
-	proxy := fmt.Sprintf("%s://kvault:%s@%s", su.Scheme, sess.Token, su.Host)
-	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	cmd := exec.CommandContext(ctx, fs.Arg(0), fs.Args()[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = append(childEnv(),
-		"HTTPS_PROXY="+proxy, "HTTP_PROXY="+proxy, "https_proxy="+proxy, "http_proxy="+proxy,
-		"SSL_CERT_FILE="+bundle, "REQUESTS_CA_BUNDLE="+bundle, "CURL_CA_BUNDLE="+bundle, "NODE_EXTRA_CA_CERTS="+caPath,
-		"KVAULT_TOKEN="+sess.Token, "KVAULT_GATEWAY="+cs.Server+"/gw",
-	)
-	return cmd.Run()
 }

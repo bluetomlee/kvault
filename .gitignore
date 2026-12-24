@@ -40,3 +40,6 @@ audit.log*
 .idea/
 .vscode/
 *.swp
+
+# Stand-in home directories made by the sandbox tests
+.sandbox-test-*/

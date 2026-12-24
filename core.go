@@ -120,6 +120,11 @@ type Core struct {
 	stsCache map[string]*stsLease
 	watcher  watcher
 	jarMu    sync.Mutex
+	keptMu   sync.Mutex
+	kept     []kept
+	keptGen  uint64
+	keptSet  bool
+	captures limiter
 	winMu    sync.Mutex
 	windows  map[string]*approvalWindow
 }
@@ -675,6 +680,17 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 		return
 	}
 	e.Agent = ag.Name
+	// A credential in the URL is refused or reported further down; here it
+	// is kept out of every audit line this request writes.
+	if c.Store.Settings().Scan != "" {
+		mine := c.keptValues()
+		if leakIn([]byte(e.Path), mine) != "" {
+			e.Path = "[withheld: carries a credential]"
+		}
+		if leakIn([]byte(e.Query), mine) != "" {
+			e.Query = "[withheld: carries a credential]"
+		}
+	}
 	if !validHostPort(hostport) {
 		c.deny(w, e, http.StatusBadRequest, "not a host name kvault accepts")
 		return
@@ -765,6 +781,56 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 		return
 	}
 	e.Secrets = p.names()
+	// A credential in what the agent itself sent is one leaving by the
+	// wrong door: refused, or reported, before anything else happens.
+	var sr *scanReader
+	if scan := c.Store.Settings().Scan; scan != "" {
+		mine := c.keptValues()
+		what, where := c.scanHead(r, agentHeaders, mine)
+		if what == "" && inspected {
+			if what = leakIn(smallBody, mine); what != "" {
+				where = "in the body"
+			}
+		}
+		if what != "" {
+			c.reportLeak(e, what, where, scan == "block")
+			if scan == "block" {
+				c.deny(w, e, http.StatusForbidden, leakReason(what, where))
+				return
+			}
+		} else if !inspected && r.ContentLength != 0 {
+			sr = &scanReader{src: r.Body, mine: mine, block: scan == "block"}
+			if !sr.block {
+				// Recorded the moment it is seen, from a copy: the entry
+				// itself is still being filled in by this goroutine.
+				snap := *e
+				sr.onHit = func(what string) { c.reportLeak(&snap, what, "in the body", false) }
+			}
+			r.Body = sr
+		}
+	}
+	// leaked reports, and answers for, a body that was stopped part-way.
+	leaked := func() bool {
+		if sr == nil || sr.blocked() == "" {
+			return false
+		}
+		c.reportLeak(e, sr.hit, "in the body", true)
+		c.deny(w, e, http.StatusForbidden, leakReason(sr.hit, "in the body"))
+		return true
+	}
+	// A secret that captures issued credentials does so by reading the
+	// response; an upgraded connection is not read.
+	var capSec *Secret
+	for _, sec := range p.use {
+		if sec.Capture {
+			capSec = sec
+			break
+		}
+	}
+	if capSec != nil && websocket {
+		c.deny(w, e, http.StatusForbidden, fmt.Sprintf("secret %q captures issued credentials and cannot be used on WebSocket upgrades", capSec.Name))
+		return
+	}
 	if p.action == "approve" {
 		// An approver may have approved this in advance for a job that
 		// runs unattended.
@@ -810,6 +876,9 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 				b, rel, code, reason := c.inspectBody(w, r, "put up for approval")
 				defer rel()
 				if code != 0 {
+					if leaked() {
+						return
+					}
 					c.deny(w, e, code, reason)
 					return
 				}
@@ -1081,6 +1150,9 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 	if signer != nil {
 		body, rel, code, reason := c.bufferBody(w, r)
 		if code != 0 {
+			if leaked() {
+				return
+			}
 			c.deny(w, e, code, reason)
 			return
 		}
@@ -1128,7 +1200,24 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 			return fresh
 		}
 	}
-	relay(c.Transport, w, r, scrub, websocket, alive, filter, func(status int, reason string) error {
+	var mask func(io.Writer) io.WriteCloser
+	if capSec != nil {
+		got := &capture{}
+		holder := ag
+		mask = func(w io.Writer) io.WriteCloser { return c.newMasker(w, holder, got) }
+		// Deferred: what was taken out of a response is kept even when the
+		// response itself broke off.
+		defer func() { c.keep(e, capSec, got) }()
+	}
+	if sr != nil && sr.block {
+		defer func() {
+			if sr.hit != "" {
+				c.reportLeak(e, sr.hit, "in the body", true)
+				c.watch(e.Agent, true, nil)
+			}
+		}()
+	}
+	relayWith(c.Transport, w, r, scrub, websocket, alive, filter, mask, func(status int, reason string) error {
 		res := *e
 		res.Decision, res.Status, res.Reason = "result", status, reason
 		if reason != "" {
@@ -1142,6 +1231,13 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 // secrets from it. done records the outcome; if it fails (the audit log
 // could not be written) the response is withheld.
 func relay(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scrub []usedSecret, websocket bool, alive func() bool, filter func(*http.Response) []usedSecret, done func(status int, reason string) error) {
+	relayWith(rt, w, r, scrub, websocket, alive, filter, nil, done)
+}
+
+// relayWith is relay with one more stage: mask, when given, sees the
+// upstream's bytes before the redactor does.
+func relayWith(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scrub []usedSecret, websocket bool, alive func() bool, filter func(*http.Response) []usedSecret, mask func(io.Writer) io.WriteCloser, done func(status int, reason string) error) {
+	inspecting := len(scrub) > 0 || mask != nil
 	// An upstream that stops talking must not hold a connection and a
 	// goroutine for ever: the request is cancelled when nothing has arrived
 	// for upstreamIdle.
@@ -1160,7 +1256,7 @@ func relay(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scrub [
 		out.Header.Set("Connection", "Upgrade")
 		out.Header.Set("Upgrade", "websocket")
 	}
-	if len(scrub) > 0 {
+	if inspecting {
 		// Let the transport negotiate gzip itself so the body reaches the
 		// redactor decompressed.
 		out.Header.Del("Accept-Encoding")
@@ -1171,14 +1267,21 @@ func relay(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scrub [
 	}
 	resp, err := rt.RoundTrip(out)
 	if err != nil {
+		if s, ok := r.Body.(*scanReader); ok && s.blocked() != "" {
+			// The body was cut off by kvault, before the credential in it left.
+			done(http.StatusForbidden, "the request body carried "+s.hit)
+			http.Error(w, "kvault: "+leakReason(s.hit, "in the body"), http.StatusForbidden)
+			return
+		}
 		fail("upstream request failed")
 		return
 	}
 	defer resp.Body.Close()
 	if filter != nil {
 		scrub = append(scrub, filter(resp)...)
+		inspecting = inspecting || len(scrub) > 0
 	}
-	if len(scrub) > 0 {
+	if inspecting {
 		// Anything kvault cannot read, it cannot scrub: fail closed.
 		if enc := resp.Header.Get("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
 			fail("upstream used a content encoding kvault cannot inspect")
@@ -1202,6 +1305,15 @@ func relay(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scrub [
 	hdr := w.Header()
 	for k, vals := range resp.Header {
 		for _, v := range vals {
+			if mask != nil {
+				// A credential issued in a header (a token, a cookie) is
+				// taken out like one in the body.
+				var buf bytes.Buffer
+				mw := mask(&buf)
+				mw.Write([]byte(v))
+				mw.Close()
+				v = buf.String()
+			}
 			hdr.Add(k, redactHeaderWith(v, m))
 		}
 	}
@@ -1213,12 +1325,17 @@ func relay(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scrub [
 	for _, h := range hopHeaders {
 		hdr.Del(h)
 	}
-	if len(scrub) > 0 {
+	if inspecting {
 		hdr.Del("Content-Length")
 	}
 	w.WriteHeader(resp.StatusCode)
-	red := newRedactorFor(flushWriter{w}, m)
+	var red io.WriteCloser = newRedactorFor(flushWriter{w}, m)
+	if mask != nil {
+		red = mask(red)
+	}
 	if _, err := io.Copy(red, idleReader{resp.Body, idle}); err != nil {
+		// What the masker still holds is flushed (masked) or dropped with
+		// the connection; either way nothing unexamined goes out.
 		// The upstream broke off. The length was removed above, so ending
 		// the response normally would hand the agent a truncated body that
 		// looks complete. Cut the connection instead.

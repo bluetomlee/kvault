@@ -57,6 +57,8 @@ go install .                 # or: install into $(go env GOPATH)/bin
 
 One test runs the approval page's script and is skipped when `node` is not installed. A test that writes to the macOS keychain runs only with `KVAULT_TEST_KEYCHAIN=1`.
 
+What it defends against and where it stops: `THREAT_MODEL.md`. `./build.sh verify` checks that the same source gives the same binary, byte for byte; `./build.sh all` writes binaries and checksums to `dist/`.
+
 ## Configuration
 
 Behaviour is set with command-line flags. A few things come from the environment; [`.env.example`](.env.example) lists them. kvault does not load `.env` files itself.
@@ -68,6 +70,43 @@ Behaviour is set with command-line flags. A few things come from the environment
 | `KVAULT_KEY_COMMAND` | Shell command that prints the master key |
 | `KVAULT_MASTER_KEY` | The master key itself, 32 bytes in base64. Wins over every other source |
 | `KVAULT_TOKEN` | Agent token used by `kvault env` when `--token` is not given |
+
+## The short way
+
+For one person on one machine, four commands:
+
+```sh
+kvault init
+kvault import .env                 # moves the keys it recognises into kvault, leaves stand-ins in the file
+kvault serve &
+kvault run --sandbox -- claude     # or any other command
+```
+
+`kvault import` knows the usual services (`kvault presets` lists them): for each key it finds, it stores the value bound to that service's host and header, and rewrites the line with a stand-in that is shaped like a key and worth nothing. Variables it does not recognise are left as they are and named, so you can store them by hand. Add ready-made rules with `--profile github=readonly`. Nothing is backed up: a backup would be the plaintext again. If the file was ever committed or copied, the old values are still out there and should be changed.
+
+`kvault run` asks the kvault on this machine for a session that lasts as long as the command, points the command's proxy settings and CA bundle at kvault, and revokes the session when the command exits. If `kvault run` itself is killed, the session ends when its connection to kvault drops (with a kvault on this machine; a session from a team login lasts until its expiry). No agent token has to be created or kept.
+
+`--sandbox` (macOS) closes the two ways round a credential proxy. The command
+
+- can open network connections to kvault and nowhere else;
+- cannot read where credentials are kept: kvault's own directory, `~/.ssh`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.netrc`, `~/.npmrc`, the keychains, browser profiles, shell history and the like;
+- can write only below the directory it was started in and in the temporary directories, and not to `.git/hooks`, `.git/config` or `.gitmodules`;
+- starts without the environment variables that are named or shaped like credentials (the names are printed).
+
+Loosen it where a tool needs it: `--write DIR`, `--show PATH`, `--hide PATH`, `--port N` (a local port it may connect to), `--allow-listen`, `--allow-keychain`, `--keep-env NAME`, `--read-only`. It is built on `sandbox-exec`: a deny-list enforced by the operating system, not a virtual machine. Without `--sandbox`, a program running as you can read kvault's key file and every other credential on the machine, and kvault then protects only what exists nowhere else. On Linux there is no `--sandbox` yet: run the command in a container whose only route out is kvault.
+
+A new installation refuses requests in which an agent sends something shaped like a credential (`kvault settings scan block|report|off`): a key pasted into a prompt, read from a file, or one kvault itself stores. The request is refused before the credential leaves, and the audit log says what kind it was and where, never the value. It recognises credentials as they are normally written; one that has been encoded or split first is not found.
+
+## Presets
+
+```sh
+kvault presets
+kvault secret set gh --preset github --profile safe-write
+```
+
+A preset sets the host and header for a well-known service. A profile is a ready-made set of rules: `readonly` where it makes sense; for GitHub also `safe-write`, which allows everyday work and puts deletions and anything under settings, keys, hooks, secrets and collaborators in front of a person. Read a profile's rules with `kvault secret rules NAME` before relying on it.
+
+`--capture` is for services that issue credentials through their API. A credential found in a response is replaced by a label before the agent sees it and kept as `captured/...`; `kvault secret adopt captured/NAME --as NAME --header Authorization --format 'Bearer {}'` (or `--kind sigv4` for an AWS key pair) makes it a secret like any other. Responses through such a secret are held back by up to 16 KB while they are examined.
 
 ## Quick start
 
@@ -347,7 +386,9 @@ Said plainly, so nobody assumes otherwise:
 - **An administration API.** Secrets, grants and roles are managed with the CLI on the kvault host. There is no two-person rule for those changes.
 - **Automatic rotation** of a secret right after it is stored.
 - **A native KMS client.** Use `--key command` with your KMS's CLI.
-- **Review by people.** Every review so far was done by AI agents: five acceptance rounds and twenty adversarial ones. The twentieth, a fresh read of the whole code, still found two serious bugs that nineteen earlier rounds had missed. Take that as the measure of what such reviews are worth: use kvault for a pilot with secrets you could afford to rotate, and have a professional audit and penetration test done before it guards anything that matters.
+- **A sandbox on Linux.** `kvault run --sandbox` is macOS only.
+- **Signed releases.** `build.sh` makes reproducible binaries and checksums; nobody signs them.
+- **Review by people.** Every review so far was done by AI agents: five acceptance rounds and twenty-one adversarial ones. The twentieth, a fresh read of the whole code, still found two serious bugs that nineteen earlier rounds had missed. Take that as the measure of what such reviews are worth: use kvault for a pilot with secrets you could afford to rotate, and have a professional audit and penetration test done before it guards anything that matters.
 - **Bounded bookkeeping in a few places.** The list of frozen identities grows by one entry per freeze and is never trimmed; a minted credential whose lease is being renewed at the very moment a response passes is not scrubbed from that one response.
 
 ## What this does not protect against

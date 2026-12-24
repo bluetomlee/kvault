@@ -37,6 +37,9 @@ type Settings struct {
 	// Frozen lists agents ("name") and people ("user:e-mail") whose tokens
 	// are refused until someone unfreezes them.
 	Frozen []string `json:"frozen,omitempty"`
+	// Scan looks at what agents send for credentials that should not be
+	// leaving: "block" refuses such a request, "report" only records it.
+	Scan string `json:"scan,omitempty"`
 }
 
 func (st Settings) frozen(names ...string) bool {
