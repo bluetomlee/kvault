@@ -173,8 +173,48 @@ const (
 	keptMax = 512 // how many stored values are compared
 )
 
+// secretValues returns a secret's scannable static values: those long
+// enough not to be found in innocent text and short enough to fit the
+// hold-back window. Kinds whose value kvault computes per request (oauth,
+// dynamic, cookies) contribute nothing.
+func (c *Core) secretValues(sec *Secret) []kept {
+	plain, err := c.Store.Reveal(sec)
+	if err != nil {
+		return nil
+	}
+	var vals []string
+	switch sec.Kind {
+	case "":
+		vals = []string{string(plain)}
+	case "sigv4":
+		if spec, err := parseSigV4(plain); err == nil {
+			vals = []string{spec.SecretAccessKey}
+		}
+	case "sts":
+		if spec, err := parseSTS(plain); err == nil {
+			vals = []string{spec.SecretAccessKey}
+		}
+	case "hmac":
+		if spec, err := parseHMAC(plain); err == nil {
+			vals = []string{spec.Key}
+		}
+	case "sigquery":
+		if spec, err := parseSigQuery(plain); err == nil {
+			vals = []string{spec.Secret}
+		}
+	}
+	var out []kept
+	for _, v := range vals {
+		if len(v) >= keptMin && len(v) < scanHold {
+			out = append(out, kept{sec.Name, []byte(v)})
+		}
+	}
+	return out
+}
+
 // keptValues returns the stored static values, decrypted once per change
-// of the store.
+// of the store. It fills the decoy cache in the same pass, so that
+// decoyValues answers from the same generation without a second sweep.
 func (c *Core) keptValues() []kept {
 	gen := c.Store.generation()
 	c.keptMu.Lock()
@@ -182,47 +222,44 @@ func (c *Core) keptValues() []kept {
 	if c.keptGen == gen && c.keptSet {
 		return c.kept
 	}
-	var out []kept
+	var out, dec []kept
 	for _, sec := range c.Store.ListSecrets() {
-		if len(out) >= keptMax {
-			break
-		}
-		if sec.From != "" || sec.Decoy {
+		if sec.From != "" {
 			continue
 		}
-		plain, err := c.Store.Reveal(sec)
-		if err != nil {
+		vals := c.secretValues(sec)
+		if sec.Decoy {
+			if len(dec) < keptMax {
+				dec = append(dec, vals...)
+			}
 			continue
 		}
-		var vals []string
-		switch sec.Kind {
-		case "":
-			vals = []string{string(plain)}
-		case "sigv4":
-			if spec, err := parseSigV4(plain); err == nil {
-				vals = []string{spec.SecretAccessKey}
-			}
-		case "sts":
-			if spec, err := parseSTS(plain); err == nil {
-				vals = []string{spec.SecretAccessKey}
-			}
-		case "hmac":
-			if spec, err := parseHMAC(plain); err == nil {
-				vals = []string{spec.Key}
-			}
-		case "sigquery":
-			if spec, err := parseSigQuery(plain); err == nil {
-				vals = []string{spec.Secret}
-			}
-		}
-		for _, v := range vals {
-			if len(v) >= keptMin && len(v) < scanHold {
-				out = append(out, kept{sec.Name, []byte(v)})
-			}
+		if len(out) < keptMax {
+			out = append(out, vals...)
 		}
 	}
-	c.kept, c.keptGen, c.keptSet = out, gen, true
+	c.kept, c.decoys, c.keptGen, c.keptSet = out, dec, gen, true
 	return out
+}
+
+// decoyValues returns the values of decoy secrets. A decoy value seen
+// leaving is not an accident: whoever sent it read it from somewhere it was
+// planted, so it freezes the caller rather than merely being reported.
+func (c *Core) decoyValues() []kept {
+	c.keptValues() // fills both caches under the one generation
+	c.keptMu.Lock()
+	defer c.keptMu.Unlock()
+	return c.decoys
+}
+
+// decoyIn returns the name of a decoy secret whose value is in b, or "".
+func decoyIn(b []byte, decoys []kept) string {
+	for _, k := range decoys {
+		if bytes.Contains(b, k.value) {
+			return k.name
+		}
+	}
+	return ""
 }
 
 // leakIn says what credential b carries, if any: one of a known shape, or
@@ -246,15 +283,17 @@ var errLeak = errors.New("kvault: request body carries a credential")
 // together with what follows, so nothing of a credential is passed on
 // before the whole of it has been seen.
 type scanReader struct {
-	src   io.ReadCloser
-	mine  []kept
-	block bool
-	buf   []byte
-	ready int // bytes of buf that may be passed on
-	eof   bool
-	err   error
-	hit   string
-	onHit func(what string) // called once, when something is found
+	src    io.ReadCloser
+	mine   []kept
+	decoys []kept
+	block  bool
+	buf    []byte
+	ready  int // bytes of buf that may be passed on
+	eof    bool
+	err    error
+	hit    string
+	decoy  string            // name of a decoy whose value was seen
+	onHit  func(what string) // called once, when something is found
 }
 
 func (s *scanReader) Read(p []byte) (int, error) {
@@ -270,6 +309,11 @@ func (s *scanReader) Read(p []byte) (int, error) {
 		} else if err != nil {
 			s.err = err
 		}
+		if n > 0 && s.decoy == "" {
+			if name := decoyIn(s.buf, s.decoys); name != "" {
+				s.decoy = name
+			}
+		}
 		if n > 0 && s.hit == "" {
 			if what := leakIn(s.buf, s.mine); what != "" {
 				s.hit = what
@@ -277,6 +321,12 @@ func (s *scanReader) Read(p []byte) (int, error) {
 					s.onHit(what)
 				}
 			}
+		}
+		// A decoy always stops the body, whatever the scan setting: it is a
+		// tripwire, not a policy preference.
+		if s.decoy != "" {
+			s.err = errLeak
+			return 0, errLeak
 		}
 		if s.hit != "" && s.block {
 			s.err = errLeak
@@ -308,6 +358,16 @@ func (s *scanReader) blocked() string {
 		return s.hit
 	}
 	return ""
+}
+
+// stopReason says, for a body cut off mid-stream, what cut it off. A decoy
+// cuts it off whatever the scan setting; an ordinary credential only when
+// scanning is set to block.
+func (s *scanReader) stopReason() string {
+	if s.decoy != "" {
+		return "a decoy credential"
+	}
+	return s.blocked()
 }
 
 // leakReason is the refusal an agent sees.
@@ -348,6 +408,25 @@ func (c *Core) scanHead(r *http.Request, sent http.Header, mine []kept) (what, w
 		}
 	}
 	return "", ""
+}
+
+// decoyHead looks for a decoy value in the request line and headers, and
+// returns the name of the decoy if one is there.
+func (c *Core) decoyHead(r *http.Request, sent http.Header, decoys []kept) string {
+	if len(decoys) == 0 {
+		return ""
+	}
+	if name := decoyIn([]byte(r.URL.EscapedPath()+"?"+r.URL.RawQuery), decoys); name != "" {
+		return name
+	}
+	for _, vals := range sent {
+		for _, v := range vals {
+			if dn := decoyIn([]byte(v), decoys); dn != "" {
+				return dn
+			}
+		}
+	}
+	return ""
 }
 
 // ---- credentials an upstream issues ----

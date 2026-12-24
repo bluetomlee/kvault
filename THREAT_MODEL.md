@@ -35,15 +35,16 @@ Credentials for remote services: API keys, tokens, signing keys, login sessions.
 5. **Sandbox** (macOS, opt-in). The command cannot reach the network except through kvault, cannot read where credentials are kept, and cannot write outside its working directory and the temporary directories.
 6. **Outbound scanning** (on for new installations). A request in which the agent sends something shaped like a credential, or a value kvault keeps, is refused or reported.
 7. **Response scrubbing and capture.** Secrets echoed by an upstream, and credentials it issues, are taken out before the agent sees them.
+8. **Decoys and egress alerts** (opt-in). Fake credentials planted where an intruder would look freeze the caller the moment one is used; an alert fires when a sandboxed command is refused a host no secret is bound to. These do not prevent, they detect: they turn a quiet foothold into a noticed one, and the longer an agent probes, the likelier it trips.
 
-Items 5 to 7 work by recognising things: paths, shapes, values. They stop accidents and unsophisticated theft. They are not proofs, and an attacker who knows them can work around them in the ways listed next.
+Items 5 to 8 work by recognising things: paths, shapes, values. They stop accidents and unsophisticated theft, and raise the odds that a patient intruder is caught. They are not proofs, and an attacker who knows them can work around them in the ways listed next.
 
 ## What an attacker can still do
 
 **A hijacked agent, sandboxed:**
 - Make any request the rules allow, at the rate the limits allow. kvault prevents taking the key, not misusing it. This is the largest remaining risk, and rules, quotas and approvals are the tools against it.
 - Read and change everything in its working directory, and read most of the rest of the home directory that is not on the hidden list.
-- Send data it can read to any host that has a secret bound (as the body of an allowed request), encoded if need be to pass the scanner.
+- Send data it can read to any host that has a secret bound (as the body of an allowed request), encoded if need be to pass the scanner. This is not stopped: kvault knows credential shapes and its own stored values, not which of your business data is sensitive. Decoys and egress alerts may catch the agent before it gets this far, but do not close this gap.
 - Use the session token it was given until the command ends.
 - Attempt to leave the sandbox. The sandbox is the operating system's deny-list mechanism, not a virtual machine: a kernel or sandbox bug, or a way out through a system service that the profile does not close, defeats it.
 

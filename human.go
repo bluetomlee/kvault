@@ -40,6 +40,10 @@ type Settings struct {
 	// Scan looks at what agents send for credentials that should not be
 	// leaving: "block" refuses such a request, "report" only records it.
 	Scan string `json:"scan,omitempty"`
+	// EgressAlert, when on, tells the webhooks each time an agent is refused
+	// a host that has no bound secret. Under a sandboxed run kvault is the
+	// only way out, so a refused host is what a call home looks like.
+	EgressAlert bool `json:"egress_alert,omitempty"`
 }
 
 func (st Settings) frozen(names ...string) bool {

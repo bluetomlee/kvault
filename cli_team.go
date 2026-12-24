@@ -63,6 +63,11 @@ func runSettings(dir string, args []string) error {
 			scan = "off"
 		}
 		fmt.Println("scan:", scan)
+		egress := "off"
+		if s.EgressAlert {
+			egress = "on"
+		}
+		fmt.Println("egress:", egress)
 		return nil
 	case "origin":
 		if len(args) != 2 {
@@ -239,6 +244,12 @@ func runSettings(dir string, args []string) error {
 			mode = ""
 		}
 		return st.UpdateSettings(func(s *Settings) error { s.Scan = mode; return nil })
+	case "egress":
+		if len(args) != 2 || (args[1] != "on" && args[1] != "off") {
+			return errors.New("usage: kvault settings egress on|off")
+		}
+		on := args[1] == "on"
+		return st.UpdateSettings(func(s *Settings) error { s.EgressAlert = on; return nil })
 	case "notify":
 		urls := []string{}
 		if len(args) > 1 {

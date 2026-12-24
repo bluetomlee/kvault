@@ -122,6 +122,7 @@ type Core struct {
 	jarMu    sync.Mutex
 	keptMu   sync.Mutex
 	kept     []kept
+	decoys   []kept
 	keptGen  uint64
 	keptSet  bool
 	captures limiter
@@ -158,6 +159,24 @@ func (c *Core) trip(ag *Agent, secret string) {
 	c.freeze(name)
 	c.Audit.Log(&AuditEntry{Mode: "decoy", Agent: ag.Name, Decision: "freeze", Secrets: []string{secret}, Reason: "used a decoy secret; froze " + name})
 	c.notify("decoy", nil, fmt.Sprintf("ALERT: %s used the decoy secret %s and has been frozen. Treat its machine as compromised.", plainText(ag.Name), plainText(secret)))
+}
+
+const egressAlertWindow = 10 * time.Minute
+
+// egressAlert tells the webhooks that an agent was refused a host with no
+// bound secret. Under a sandboxed run kvault is the only way out, so a
+// refused host is what a call home looks like. It is throttled to one
+// message per agent and host per window, so a beacon that retries hard does
+// not become a flood of its own.
+func (c *Core) egressAlert(agent, hostport string) {
+	if agent == "" || !c.Store.Settings().EgressAlert {
+		return
+	}
+	if !c.limits.allow("egress\x00"+agent+"\x00"+hostport, 1, egressAlertWindow) {
+		return
+	}
+	host := displayHost(hostport)
+	c.notify("egress", nil, fmt.Sprintf("BEACON? %s tried to reach %s, which is bound to no secret. A sandboxed agent has no other way out, so treat a host it keeps reaching as a call home.", plainText(agent), plainText(host)))
 }
 
 // freeze stops an identity. It is recorded in the store so that it lasts,
@@ -282,6 +301,7 @@ func (c *Core) Check(who Caller, hostport, mode string) Verdict {
 		return Verdict{Agent: ag.Name, Action: "intercept"}
 	}
 	if !c.Passthrough {
+		c.egressAlert(ag.Name, hostport)
 		return refuse("deny", http.StatusForbidden, "host is not bound to any secret this agent may use")
 	}
 	if c.limited(ag) {
@@ -402,6 +422,9 @@ func (c *Core) plan(ag *Agent, r *http.Request, hostport, mode string, websocket
 		p.secrets = kept
 	}
 	if len(p.secrets) == 0 {
+		if mode == "gateway" {
+			c.egressAlert(ag.Name, hostport)
+		}
 		return nil, http.StatusForbidden, "no secret is bound to this host for this agent"
 	}
 	byName := make(map[string]*Secret, len(p.secrets))
@@ -786,6 +809,22 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 	var sr *scanReader
 	if scan := c.Store.Settings().Scan; scan != "" {
 		mine := c.keptValues()
+		decoys := c.decoyValues()
+		// A decoy value in the head, or in a body already in hand, trips at
+		// once: whoever sent it read it from somewhere it was planted. A
+		// decoy in a streaming body trips through the scanReader below.
+		if name := c.decoyHead(r, agentHeaders, decoys); name != "" {
+			c.trip(ag, name)
+			c.deny(w, e, http.StatusForbidden, decoyPrefix+name)
+			return
+		}
+		if inspected {
+			if name := decoyIn(smallBody, decoys); name != "" {
+				c.trip(ag, name)
+				c.deny(w, e, http.StatusForbidden, decoyPrefix+name)
+				return
+			}
+		}
 		what, where := c.scanHead(r, agentHeaders, mine)
 		if what == "" && inspected {
 			if what = leakIn(smallBody, mine); what != "" {
@@ -799,7 +838,7 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 				return
 			}
 		} else if !inspected && r.ContentLength != 0 {
-			sr = &scanReader{src: r.Body, mine: mine, block: scan == "block"}
+			sr = &scanReader{src: r.Body, mine: mine, decoys: decoys, block: scan == "block"}
 			if !sr.block {
 				// Recorded the moment it is seen, from a copy: the entry
 				// itself is still being filled in by this goroutine.
@@ -811,7 +850,15 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 	}
 	// leaked reports, and answers for, a body that was stopped part-way.
 	leaked := func() bool {
-		if sr == nil || sr.blocked() == "" {
+		if sr == nil {
+			return false
+		}
+		if sr.decoy != "" {
+			c.trip(ag, sr.decoy)
+			c.deny(w, e, http.StatusForbidden, decoyPrefix+sr.decoy)
+			return true
+		}
+		if sr.blocked() == "" {
 			return false
 		}
 		c.reportLeak(e, sr.hit, "in the body", true)
@@ -1209,9 +1256,15 @@ func (c *Core) Forward(w http.ResponseWriter, r *http.Request, who Caller, hostp
 		// response itself broke off.
 		defer func() { c.keep(e, capSec, got) }()
 	}
-	if sr != nil && sr.block {
+	if sr != nil {
 		defer func() {
-			if sr.hit != "" {
+			// A decoy in a streamed body: freeze, once the stream has been
+			// read far enough for the scanReader to have seen it.
+			if sr.decoy != "" {
+				c.trip(ag, sr.decoy)
+				return
+			}
+			if sr.block && sr.hit != "" {
 				c.reportLeak(e, sr.hit, "in the body", true)
 				c.watch(e.Agent, true, nil)
 			}
@@ -1267,8 +1320,13 @@ func relayWith(rt http.RoundTripper, w http.ResponseWriter, r *http.Request, scr
 	}
 	resp, err := rt.RoundTrip(out)
 	if err != nil {
-		if s, ok := r.Body.(*scanReader); ok && s.blocked() != "" {
+		if s, ok := r.Body.(*scanReader); ok && s.stopReason() != "" {
 			// The body was cut off by kvault, before the credential in it left.
+			if s.decoy != "" {
+				done(http.StatusForbidden, decoyPrefix+s.decoy)
+				http.Error(w, "kvault: "+decoyPrefix+s.decoy, http.StatusForbidden)
+				return
+			}
 			done(http.StatusForbidden, "the request body carried "+s.hit)
 			http.Error(w, "kvault: "+leakReason(s.hit, "in the body"), http.StatusForbidden)
 			return

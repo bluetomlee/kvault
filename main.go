@@ -43,6 +43,8 @@ Setup
   kvault import .env [--prefix NAME/] [--profile github=readonly] [--dry-run]
                                              move the keys in a .env file into kvault, leave stand-ins behind
   kvault secret adopt captured/NAME --as NAME [--header H --format F | --kind sigv4]
+  kvault decoy seed [--dir DIR] [--file .env] [--kinds aws,github,...] [--dry-run]
+                                             plant fake credentials as bait; using one freezes the caller
   kvault secret rules NAME                   show the rules
   kvault secret rules NAME --rule '...'...   replace them        --clear   remove them all
   kvault secret ls | rm NAME
@@ -89,6 +91,7 @@ Run a command through kvault
           --read-only  --keep-env NAME
   kvault login --server https://kvault.example.com [--ca ca.pem]
   kvault settings scan block|report|off      refuse (or record) requests in which an agent sends a credential
+  kvault settings egress on|off              tell the webhooks when an agent is refused a host with no secret
 
 Operate
   kvault approvals            list requests waiting for approval
@@ -168,6 +171,8 @@ func run(args []string) error {
 		return runPresets(os.Stdout)
 	case "import":
 		return runImport(dir, args[1:])
+	case "decoy":
+		return runDecoy(dir, args[1:])
 	case "agent":
 		return runAgent(dir, args[1:])
 	case "serve", "keeper":

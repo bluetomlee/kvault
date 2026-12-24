@@ -353,11 +353,15 @@ For a request that needs one approval (a `high` secret, or a rule with `approve`
 ```sh
 kvault freeze user:alice@example.com        # or an agent name, or workload:NAME; takes effect on the next request
 kvault secret set infra/old-root --decoy --host internal.example.com    # a trap
+kvault decoy seed                            # plant believable fake credentials as bait
+kvault settings egress on                    # alert when an agent is refused a host with no secret
 kvault settings anomaly --denials 50 --secrets 20
 kvault serve --audit-forward https://siem.example.com/ingest
 ```
 
 Using a decoy freezes the caller and raises an alert. For a person's agent that means the person, since their machine is what is suspect; for a session minted by a service or a job it means that one session, so one bad task cannot stop the others; it only springs for callers whose grant covers it, so grant it as widely as the real secrets around it. Every refusal with a 4xx status counts towards `--denials` except rate-limit refusals (429). A freeze takes effect in the running process at once, even if the store cannot be written at that moment, and is written down as soon as it can be. The anomaly thresholds freeze an identity that is refused too often or reaches for too many different secrets within ten minutes.
+
+**Decoy seeding and egress alerts** are for the case where an agent has already taken over a machine and is driven from somewhere else — reading what it finds, reaching for what it can, sending results home. `kvault decoy seed` plants believable but fake credentials (an AWS key, a GitHub token, an `sk-` key) in a `.env` file, and stores each as a decoy. The real credentials are in kvault and never on disk; the planted ones are worthless to read and, the moment one is used in a request, the caller is frozen and the webhooks are told. The value is watched by the outbound scan, so keep `kvault settings scan` on; copy the planted lines wherever an intruder would rummage (a shell profile, CI variables, `~/.aws`). A patient agent that keeps probing is more likely to trip a planted value the longer it runs, which is why this helps most against a foothold that never leaves. `kvault settings egress on` tells the webhooks each time an agent is refused a host that no secret is bound to: under `kvault run --sandbox` kvault is the only way out, so a host a command keeps reaching for is what a call home looks like. It is throttled to one alert per agent and host every ten minutes. Neither reaches onto an attacker's machine; both run on yours.
 
 Removing a workload, or narrowing what it may use, ends the sessions it already handed out. Turning the identity provider off (`kvault settings oidc --off`) stops new logins; sessions people already minted run until they expire, an hour at most for tiered secrets. To cut them off at once, freeze the people.
 
